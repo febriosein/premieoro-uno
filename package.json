@@ -1,0 +1,15 @@
+{
+  "name": "mp4-converter-webapp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MP4 Converter Web App with resolution selector, direct target size, and video trimmer",
+  "scripts": {
+    "dev": "concurrently -n SERVER,CLIENT -c cyan,magenta \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "start": "npm --prefix server run start",
+    "test": "npm --prefix server test && npm --prefix server exec -- tsx --test client/tests/sequenceStore.test.ts"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

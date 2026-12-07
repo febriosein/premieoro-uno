@@ -1,0 +1,221 @@
+import type {
+  AudioConfig,
+  CropConfig,
+  ExportFormat,
+  ResolutionPreset,
+  SizeMode,
+  SplitConfig,
+  SubtitleStyleConfig,
+  TextPosition,
+  VideoEffectsConfig,
+} from './video';
+
+export type PremiereToolId =
+  | 'select' // V
+  | 'track_forward' // A
+  | 'track_backward' // Shift+A
+  | 'ripple' // B
+  | 'rolling' // N
+  | 'rate_stretch' // R
+  | 'razor' // C
+  | 'slip' // Y
+  | 'slide' // U
+  | 'pen' // P
+  | 'hand' // H
+  | 'zoom' // Z
+  | 'type'; // T
+
+export type TrackKind = 'video' | 'audio' | 'captions';
+
+export type ClipKind = 'video' | 'audio' | 'text';
+
+export type ClipLabelColor =
+  | 'cerulean'
+  | 'iris'
+  | 'forest'
+  | 'mango'
+  | 'rose'
+  | 'violet'
+  | 'caribbean';
+
+export type TransitionType =
+  | 'none'
+  | 'cross_dissolve'
+  | 'dip_to_black'
+  | 'dip_to_white'
+  | 'constant_power';
+
+export interface ClipTransition {
+  type: TransitionType;
+  duration: number; // seconds
+}
+
+export interface KeyframePoint {
+  /** Time offset in seconds relative to clip's timelineStart */
+  time: number;
+  /** Opacity: 0..100 (%), Volume: -48..+12 (dB) */
+  value: number;
+}
+
+export interface ClipTransform {
+  scale: number; // 10..300 (%)
+  posX: number; // -100..100 (% offset from center)
+  posY: number; // -100..100 (% offset from center)
+  rotate: 0 | 90 | 180 | 270;
+  flipH: boolean;
+  flipV: boolean;
+}
+
+export interface TitleClipStyle {
+  text: string;
+  position: TextPosition;
+  posX?: number; // normalized 0..1 optional custom placement
+  posY?: number;
+  fontSize: number;
+  color: string;
+  opacity: number;
+  boxBg: boolean;
+}
+
+export interface TimelineClip {
+  id: string;
+  name: string;
+  kind: ClipKind;
+  trackId: string;
+  /** References uploaded media jobId (null for generated text/title clips) */
+  mediaJobId: string | null;
+  /** Source file total duration (used to clamp trims, slip, rolling, slide) */
+  mediaDuration: number;
+  /** Links video & audio clips together (null when unlinked) */
+  linkGroupId: string | null;
+  /** Position on sequence timeline (seconds) */
+  timelineStart: number;
+  /** Source in/out points inside the media file (seconds) */
+  sourceIn: number;
+  sourceOut: number;
+  /** Playback speed multiplier (0.25..4.0) */
+  speed: number;
+  /** Opacity 0..100 for video/text clips */
+  opacity: number;
+  opacityKeyframes: KeyframePoint[];
+  /** Volume in dB (-48..+12) for audio clips */
+  volumeDb: number;
+  volumeKeyframes: KeyframePoint[];
+  transform: ClipTransform;
+  transitionIn: ClipTransition;
+  transitionOut: ClipTransition;
+  labelColor: ClipLabelColor;
+  disabled: boolean;
+  titleStyle?: TitleClipStyle;
+}
+
+export interface TrackState {
+  id: string;
+  name: string;
+  kind: TrackKind;
+  locked: boolean;
+  visible: boolean; // video & captions
+  muted: boolean; // audio
+  solo: boolean; // audio
+  syncLock: boolean;
+  targeted: boolean;
+  height: number; // px
+}
+
+export interface SequenceMarker {
+  id: string;
+  time: number;
+  name: string;
+  comment: string;
+  color: 'green' | 'amber' | 'red' | 'blue';
+}
+
+export interface SequenceSettings {
+  resolutionPreset: ResolutionPreset;
+  customWidth?: number;
+  customHeight?: number;
+  preventUpscale: boolean;
+  crop: CropConfig;
+  effects: VideoEffectsConfig;
+  audio: AudioConfig;
+  subtitleEnabled: boolean;
+  subtitleFileName?: string | null;
+  subtitleStyle: SubtitleStyleConfig;
+  output: {
+    format: ExportFormat;
+    sizeMode: SizeMode;
+    targetSizeBytes?: number;
+    strictMaxSize: boolean;
+    crf: number;
+    useGpu: boolean;
+    split: SplitConfig;
+    exportRange: 'entire' | 'in_out';
+  };
+  platformPresetId?: string | null;
+}
+
+export interface SequenceState {
+  tracks: TrackState[];
+  clips: TimelineClip[];
+  markers: SequenceMarker[];
+  workAreaIn: number | null;
+  workAreaOut: number | null;
+  linkedSelection: boolean;
+  snapEnabled: boolean;
+  settings: SequenceSettings;
+}
+
+export const CLIP_LABEL_COLORS: Record<
+  ClipLabelColor,
+  { bg: string; header: string; border: string; activeBorder: string; label: string }
+> = {
+  cerulean: {
+    bg: 'rgba(74, 116, 184, 0.72)',
+    header: 'rgba(37, 62, 104, 0.94)',
+    border: '#3a5c94',
+    activeBorder: '#9fd0ff',
+    label: 'Cerulean',
+  },
+  iris: {
+    bg: 'rgba(114, 108, 196, 0.72)',
+    header: 'rgba(65, 60, 125, 0.94)',
+    border: '#5a54a8',
+    activeBorder: '#c8c3ff',
+    label: 'Iris',
+  },
+  forest: {
+    bg: 'rgba(47, 143, 107, 0.65)',
+    header: 'rgba(24, 74, 55, 0.92)',
+    border: '#267054',
+    activeBorder: '#7ef0c2',
+    label: 'Forest',
+  },
+  mango: {
+    bg: 'rgba(212, 138, 42, 0.75)',
+    header: 'rgba(130, 81, 18, 0.94)',
+    border: '#a86b1d',
+    activeBorder: '#ffd485',
+    label: 'Mango',
+  },
+  rose: {
+    bg: 'rgba(186, 78, 114, 0.72)',
+    header: 'rgba(115, 41, 66, 0.94)',
+    border: '#993d5c',
+    activeBorder: '#ffadc6',
+    label: 'Rose',
+  },
+  violet: {
+    bg: 'rgba(148, 82, 186, 0.72)',
+    header: 'rgba(89, 44, 115, 0.94)',
+    border: '#784099',
+    activeBorder: '#e2b5ff',
+    label: 'Violet',
+  },
+  caribbean: {
+    bg: 'rgba(45, 148, 166, 0.72)',
+    header: 'rgba(24, 88, 99, 0.94)',
+    border: '#237887',
+    activeBorder: '#8ee9f7',
+    label: 'Caribbean',
+  },
+};

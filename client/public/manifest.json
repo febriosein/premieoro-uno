@@ -1,0 +1,17 @@
+{
+  "name": "MP4 Studio — Smart Video Converter & Editor",
+  "short_name": "MP4 Studio",
+  "description": "Konversi MP4, Asisten Tujuan Platform, Target Ukuran Langsung, Smart Timeline, Crop/Blur Reframe, dan Batch Queue.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

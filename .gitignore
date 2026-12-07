@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+server/dist/
+client/dist/
+*.tsbuildinfo
+
+# Runtime temp uploads & conversion outputs
+server/tmp/
+
+# Large local Whisper AI models (>100 MB) & platform-specific binaries
+server/models/whisper/*.bin
+server/bin/whisper/
+
+# Environment & logs
+.env
+.env.*
+*.log
+npm-debug.log*
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

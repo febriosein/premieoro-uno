@@ -50,15 +50,132 @@ export interface ClipTransition {
   duration: number; // seconds
 }
 
+export type KeyframeInterpolation =
+  | 'linear'
+  | 'ease_in'
+  | 'ease_out'
+  | 'ease_in_out'
+  | 'hold';
+
 export interface KeyframePoint {
   /** Time offset in seconds relative to clip's timelineStart */
   time: number;
   /** Opacity: 0..100 (%), Volume: -48..+12 (dB) */
   value: number;
+  interpolation?: KeyframeInterpolation;
+}
+
+export interface PropertyKeyframe {
+  id: string;
+  /** Time offset in seconds relative to clip's timelineStart */
+  time: number;
+  value: number;
+  interpolation: KeyframeInterpolation;
+}
+
+export type AnimatedTrackMap = Record<string, PropertyKeyframe[]>;
+
+export type BlendMode =
+  | 'normal'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'hard_light'
+  | 'soft_light'
+  | 'difference'
+  | 'exclusion';
+
+export interface OpacityMaskConfig {
+  shape: 'none' | 'ellipse' | 'rectangle';
+  /** Normalized 0..1 center & dimensions */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  feather: number; // 0..100 px
+  expansion: number; // -50..50 (%)
+  opacity: number; // 0..100 (%)
+  inverted: boolean;
+}
+
+export interface FixedVideoEffects {
+  motionEnabled: boolean;
+  uniformScale: boolean;
+  /** Width scale % when uniformScale is false (10..400) */
+  scaleWidth: number;
+  /** Continuous rotation in degrees (-360..360) */
+  rotation: number;
+  /** Pivot anchor point offset (-100..100 %) */
+  anchorX: number;
+  anchorY: number;
+  opacityEnabled: boolean;
+  blendMode: BlendMode;
+  mask: OpacityMaskConfig;
+  reverseSpeed: boolean;
+}
+
+export interface FixedAudioEffects {
+  volumeEnabled: boolean;
+  channelVolumeEnabled: boolean;
+  leftDb: number; // -48..+12 dB
+  rightDb: number; // -48..+12 dB
+  pannerEnabled: boolean;
+  /** -100 (Full Left) .. 0 (Center) .. +100 (Full Right) */
+  balance: number;
+}
+
+export type AppliedEffectType =
+  | 'lumetri_color'
+  | 'gaussian_blur'
+  | 'crop'
+  | 'ultra_key'
+  | 'sharpen'
+  | 'drop_shadow'
+  | 'film_grain'
+  | 'warp_stabilizer'
+  | 'parametric_eq'
+  | 'compressor'
+  | 'lowpass_filter'
+  | 'highpass_filter'
+  | 'denoise_fft'
+  | 'studio_echo'
+  | 'loudness_normalize';
+
+export interface AppliedEffectInstance {
+  id: string;
+  type: AppliedEffectType;
+  category: 'video' | 'audio';
+  name: string;
+  enabled: boolean; // Premiere fx bypass button
+  collapsed: boolean;
+  params: Record<string, number | string | boolean>;
+}
+
+export interface SavedEffectPreset {
+  id: string;
+  name: string;
+  category: 'video' | 'audio' | 'mixed';
+  createdAt: number;
+  fixedVideo?: Partial<FixedVideoEffects>;
+  transform?: Partial<ClipTransform>;
+  fixedAudio?: Partial<FixedAudioEffects>;
+  appliedEffects: AppliedEffectInstance[];
+}
+
+export interface PasteAttributesMask {
+  motion: boolean;
+  opacity: boolean;
+  speed: boolean;
+  volumeAndPanner: boolean;
+  videoEffects: boolean;
+  audioEffects: boolean;
+  scaleAttributeTimes: boolean;
 }
 
 export interface ClipTransform {
-  scale: number; // 10..300 (%)
+  scale: number; // 10..400 (%)
   posX: number; // -100..100 (% offset from center)
   posY: number; // -100..100 (% offset from center)
   rotate: 0 | 90 | 180 | 270;
@@ -75,6 +192,23 @@ export interface TitleClipStyle {
   color: string;
   opacity: number;
   boxBg: boolean;
+  // Essential Graphics extensions
+  fontFamily?: string;
+  fontWeight?: 400 | 600 | 700 | 800;
+  letterSpacing?: number; // px (-5..30)
+  lineHeight?: number; // 0.9..2.2
+  align?: 'left' | 'center' | 'right';
+  strokeEnabled?: boolean;
+  strokeColor?: string;
+  strokeWidth?: number; // 0..10 px
+  shadowEnabled?: boolean;
+  shadowColor?: string;
+  shadowBlur?: number; // 0..30 px
+  shadowOffsetX?: number;
+  shadowOffsetY?: number;
+  boxColor?: string;
+  boxOpacity?: number; // 0..1
+  boxPadding?: number; // 2..36 px
 }
 
 export interface TimelineClip {
@@ -107,6 +241,11 @@ export interface TimelineClip {
   labelColor: ClipLabelColor;
   disabled: boolean;
   titleStyle?: TitleClipStyle;
+  /** Adobe Premiere Pro Effect Controls full state */
+  fixedVideo?: FixedVideoEffects;
+  fixedAudio?: FixedAudioEffects;
+  animatedProps?: AnimatedTrackMap;
+  appliedEffects?: AppliedEffectInstance[];
 }
 
 export interface TrackState {

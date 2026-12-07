@@ -1,4 +1,10 @@
-import type { SequenceState } from '../types/sequence';
+import type {
+  AnimatedTrackMap,
+  AppliedEffectInstance,
+  FixedAudioEffects,
+  FixedVideoEffects,
+  SequenceState,
+} from '../types/sequence';
 import type {
   BitratePlan,
   EditDecisionList,
@@ -58,6 +64,10 @@ export interface SequenceExportPayloadDto {
       opacity: number;
       boxBg: boolean;
     };
+    fixedVideo?: FixedVideoEffects;
+    fixedAudio?: FixedAudioEffects;
+    animatedProps?: AnimatedTrackMap;
+    appliedEffects?: AppliedEffectInstance[];
   }>;
   workAreaIn: number | null;
   workAreaOut: number | null;
@@ -114,6 +124,10 @@ export function buildSequenceExportPayload(
             boxBg: c.titleStyle.boxBg,
           }
         : undefined,
+      fixedVideo: c.fixedVideo,
+      fixedAudio: c.fixedAudio,
+      animatedProps: c.animatedProps,
+      appliedEffects: c.appliedEffects,
     })),
     workAreaIn: sequence.workAreaIn,
     workAreaOut: sequence.workAreaOut,

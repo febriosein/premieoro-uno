@@ -49,11 +49,12 @@ Keunggulan utama:
 ### 1. Antarmuka Workspace Adobe Premiere Pro
 - **Top Menu Bar**: Menu dropdown interaktif `File`, `Edit`, `Sequence`, dan `Export` beserta indikator deteksi hardware GPU (`NVIDIA NVENC`, `Intel QSV`, `AMD AMF`, atau `CPU libx264`).
 - **Workspace Switcher**: Berpindah cepat antara mode `Import`, `Editing`, `Captions`, dan `Export`.
-- **Left Dock (`Project` & `Effect Controls`)**:
+- **Left Dock (`Project`, `Effect Controls`, & `Effects`)**:
   - **Project Bin**: Unggah banyak file sekaligus (video maupun audio-only: `.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`, `.flv`, `.wmv`, `.ts`, `.3gp`, `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.flac`, `.opus`), drag-and-drop langsung ke track Timeline, tombol `+` untuk menyisipkan di posisi Playhead, Batch Convert All, serta riwayat ekspor sesi.
-  - **Effect Controls**: Kontrol **per-klip** (Motion PiP: Scale, Position X/Y, Rotate, Flip H/V, Opacity & Keyframes; Editor Text Graphic `V3`; Clip Volume dB; Clip Speed & Transitions In/Out) sekaligus kontrol **tingkat Sequence** (Resolusi, Crop & Auto Reframe, Master Fades & FPS, EBU R128 Loudness Normalize, dan FFT Denoise).
+  - **Effect Controls (Two-Pane + Mini Keyframe Timeline)**: Tata letak dua-pane ala Premiere Pro dengan **Hot-Text Scrubber** angka biru, tombol **Stopwatch (`⏱`)**, navigasi **`◄ ◆ ►`**, **Mini Keyframe Timeline** (drag keyframe + klik kanan ganti interpolasi *Linear / Ease In / Ease Out / Auto Bezier / Hold* + inline **Value Graph SVG**), Fixed Video Effects (**Motion** + On-Canvas Blue Bounding Box, **Opacity** + 10 Blend Modes + Ellipse/4-Point Masks, **Time Remapping**, **Text Essential Graphics**), Fixed Audio Effects (**Volume**, **Channel Volume L/R**, **Panner Balance**), stack efek yang dapat di-bypass (`fx`)/reorder/reset/duplikat, **Paste Attributes (`Ctrl+Alt+V`)**, serta **Save Custom Effect Preset**.
+  - **Effects Browser**: Katalog searchable berisi 15 efek stackable (**Lumetri Color** + Look Presets, **Gaussian Blur**, **Sharpen**, **Crop**, **Ultra Key / Green Screen**, **Drop Shadow**, **Noise & Film Grain**, **Warp Stabilizer**, **Parametric Equalizer** + Vocal Presets, **Dynamics Compressor**, **Lowpass/Highpass Filter**, **DeNoise FFT**, **Studio Echo**, **Loudness Normalizer**) dan Transisi Video/Audio — bisa **double-click** atau **drag-and-drop** langsung ke klip di Timeline.
 - **Center (`Program Monitor`)**:
-  - Kompositor real-time `V1` + `V2` PiP + `V3` Title + `C1` Captions, overlay Crop Box interaktif, Safe Margins, transport `{` Mark In / `}` Mark Out / Step Frame / Play-Pause / Play I–O / Loop, Snapshot PNG, Auto Best Thumbnail JPG, Contact Sheet 3×3, dan tombol **3s Compare** (perbandingan Before/After 3 detik).
+  - Kompositor real-time `V1` + `V2` PiP + `V3` Title + `C1` Captions lengkap dengan **On-Canvas Motion Transform Box & Opacity Mask Overlay**, tombol **Global FX Mute (`fx`)** untuk A/B compare, overlay Crop Box interaktif, Safe Margins, transport `{` Mark In / `}` Mark Out / Step Frame / Play-Pause / Play I–O / Loop, Snapshot PNG, Auto Best Thumbnail JPG, Contact Sheet 3×3, dan tombol **3s Compare**.
 - **Right Dock (`Presets`, `Captions`, `Export`)**:
   - **Destination Presets**: WhatsApp Chat (≤ 16 MB), WhatsApp Status (60 dtk), Reels/TikTok/Shorts (9:16 Blur), Instagram Feed (4:5 Blur), Discord (≤ 10 MB), Lampiran Email (≤ 25 MB), Telegram HD (1080p ≤ 50 MB), YouTube/Arsip HD (CRF 18), serta Custom User Presets.
   - **Captions (AI Subtitle Offline)**: Transkripsi lokal dengan `whisper.cpp`, unduh model `tiny`/`base`/`small` satu klik, impor/ekspor `.SRT`/`.VTT`/`.ASS`, editor teks & timecode cue interaktif, dan kostumisasi gaya subtitle burn-in.
@@ -104,6 +105,7 @@ Keunggulan utama:
 | | `Del` / `Backspace` | Clear / Lift Delete (menghapus klip tanpa menggeser klip belakang) |
 | | `Shift + Del` | Ripple Delete (menghapus klip & otomatis menutup celah) |
 | | `Ctrl + C` / `Ctrl + X` / `Ctrl + V` | Copy / Cut / Paste klip di Playhead (atau Paste file video/audio dari clipboard) |
+| | `Ctrl + Alt + V` | Buka dialog **Paste Attributes** (salin Motion, Opacity, FX & Keyframes antar klip) |
 | | `Ctrl + D` | Terapkan transisi video **Cross Dissolve** pada klip terpilih |
 | | `Ctrl + Shift + D` | Terapkan transisi audio **Constant Power Fade** pada klip terpilih |
 | | `Shift + E` | Enable / Disable klip terpilih |
@@ -350,7 +352,7 @@ Seluruh endpoint tersedia di bawah prefix `/api`:
 
 ## Pengujian Otomatis (Automated Tests)
 
-Proyek ini dilengkapi **32 tes otomatis** (unit + integrasi FFmpeg & Whisper AI asli) yang dapat dijalankan dengan satu perintah:
+Proyek ini dilengkapi **38 tes otomatis** (unit + integrasi FFmpeg & Whisper AI asli) yang dapat dijalankan dengan satu perintah:
 
 ```bash
 npm test
@@ -358,13 +360,15 @@ npm test
 
 Ringkasan suite pengujian:
 1. `server/src/__tests__/bitrateCalculator.test.ts` — Pembulatan dimensi genap, kalkulasi 2-Pass Target Size, proteksi upscale.
-2. `server/src/__tests__/ffmpegConversion.test.ts` — Konversi MP4 end-to-end dengan target ukuran ketat & mode CRF.
-3. `server/src/__tests__/filterGraphBuilder.test.ts` — Escaping path Windows, chaining `atempo`, reframe 9:16 blur, dan Resolution Advisor.
-4. `server/src/__tests__/sequenceCompiler.test.ts` — Unit test & integrasi FFmpeg Multi-Track (`V1` + `V2` PiP + Pen Tool Opacity/Volume Keyframes + `V3` Title + `A1`/`A2` MP3 BGM + Cross Dissolve dalam batas 800 KB + 3s sample).
-5. `server/src/__tests__/splitPlanner.test.ts` — Pemecahan otomatis berdasarkan durasi/ukuran & snap ke scene marker.
-6. `server/src/__tests__/v2Features.test.ts` — Deteksi silence/filmstrip/waveform/auto-crop, ekspor 9:16 blur + loudnorm, GIF 2-stage palette, WebP, MP3, snapshot, dan ZIP.
-7. `server/src/__tests__/whisperSubtitle.test.ts` — Round-trip parser SRT, remapping cue, dan transkripsi offline nyata via `whisper.cpp` + burn-in `.ass`.
-8. `client/tests/sequenceStore.test.ts` — Verifikasi invarian matematis seluruh 12 tools Premiere Pro (`Move`, `Link/Unlink`, `Razor`, `Track Select`, `Ripple`, `Rolling`, `Rate Stretch`, `Slip`, `Slide`, `Pen Keyframes`, `Type Title`, `Transitions`, `Lift/Ripple Delete`).
+2. `server/src/__tests__/effectControlsCompiler.test.ts` — Unit test & integrasi FFmpeg nyata untuk animated Motion keyframes (`ease_in_out`), Continuous Rotation, Lumetri Color, Ellipse Mask, Gaussian Blur, Ultra Key Green Screen + Despill, Blend Mode (`screen`), Panner, 3-Band EQ, Compressor, Studio Echo, & Volume keyframes.
+3. `server/src/__tests__/ffmpegConversion.test.ts` — Konversi MP4 end-to-end dengan target ukuran ketat & mode CRF.
+4. `server/src/__tests__/filterGraphBuilder.test.ts` — Escaping path Windows, chaining `atempo`, reframe 9:16 blur, dan Resolution Advisor.
+5. `server/src/__tests__/sequenceCompiler.test.ts` — Unit test & integrasi FFmpeg Multi-Track (`V1` + `V2` PiP + Pen Tool Opacity/Volume Keyframes + `V3` Title + `A1`/`A2` MP3 BGM + Cross Dissolve dalam batas 800 KB + 3s sample).
+6. `server/src/__tests__/splitPlanner.test.ts` — Pemecahan otomatis berdasarkan durasi/ukuran & snap ke scene marker.
+7. `server/src/__tests__/v2Features.test.ts` — Deteksi silence/filmstrip/waveform/auto-crop, ekspor 9:16 blur + loudnorm, GIF 2-stage palette, WebP, MP3, snapshot, dan ZIP.
+8. `server/src/__tests__/whisperSubtitle.test.ts` — Round-trip parser SRT, remapping cue, dan transkripsi offline nyata via `whisper.cpp` + burn-in `.ass`.
+9. `client/tests/sequenceStore.test.ts` — Verifikasi invarian matematis seluruh 12 tools Premiere Pro (`Move`, `Link/Unlink`, `Razor`, `Track Select`, `Ripple`, `Rolling`, `Rate Stretch`, `Slip`, `Slide`, `Pen Keyframes`, `Type Title`, `Transitions`, `Lift/Ripple Delete`).
+10. `client/tests/effectControls.test.ts` — Verifikasi interpolasi keyframe (*Linear, Ease In, Ease Out, Auto Bezier, Hold*), Stopwatch auto-keyframing, manajemen stack efek, dan Paste Attributes dengan time scaling.
 
 ---
 

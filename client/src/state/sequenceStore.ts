@@ -1,6 +1,20 @@
 import { useCallback, useState } from 'react';
+import {
+  createDefaultFixedAudio,
+  createDefaultFixedVideo,
+  createEffectInstance,
+  getEffectCatalogEntry,
+} from '../lib/effectsCatalog';
 import type {
+  AnimatedTrackMap,
+  AppliedEffectInstance,
+  AppliedEffectType,
   ClipLabelColor,
+  FixedAudioEffects,
+  FixedVideoEffects,
+  KeyframeInterpolation,
+  PasteAttributesMask,
+  PropertyKeyframe,
   SequenceMarker,
   SequenceState,
   TimelineClip,
@@ -217,6 +231,10 @@ export function buildClipsForMedia(
       transitionOut: { type: 'none', duration: 0 },
       labelColor: targetVideoTrack === 'V2' ? 'iris' : 'cerulean',
       disabled: false,
+      fixedVideo: createDefaultFixedVideo(),
+      fixedAudio: createDefaultFixedAudio(),
+      animatedProps: {},
+      appliedEffects: [],
     });
   }
 
@@ -242,6 +260,10 @@ export function buildClipsForMedia(
       transitionOut: { type: 'none', duration: 0 },
       labelColor: meta.mediaType === 'audio' ? 'caribbean' : 'forest',
       disabled: false,
+      fixedVideo: createDefaultFixedVideo(),
+      fixedAudio: createDefaultFixedAudio(),
+      animatedProps: {},
+      appliedEffects: [],
     });
   }
 
@@ -598,11 +620,25 @@ export function opRazorSplit(
       .filter((k) => k.time >= localCut)
       .map((k) => ({ ...k, time: Number((k.time - localCut).toFixed(3)) }));
 
+    const leftAnim: AnimatedTrackMap = {};
+    const rightAnim: AnimatedTrackMap = {};
+    if (clip.animatedProps) {
+      for (const [k, list] of Object.entries(clip.animatedProps)) {
+        const l = list.filter((pt) => pt.time <= localCut);
+        const r = list
+          .filter((pt) => pt.time >= localCut)
+          .map((pt) => ({ ...pt, id: uid('kf'), time: Number((pt.time - localCut).toFixed(3)) }));
+        if (l.length > 0) leftAnim[k] = l;
+        if (r.length > 0) rightAnim[k] = r;
+      }
+    }
+
     nextClips.push({
       ...clip,
       sourceOut: sourceCut,
       opacityKeyframes: leftOpacityKfs,
       volumeKeyframes: leftVolKfs,
+      animatedProps: leftAnim,
       transitionOut: { type: 'none', duration: 0 },
     });
 
@@ -614,6 +650,12 @@ export function opRazorSplit(
       sourceIn: sourceCut,
       opacityKeyframes: rightOpacityKfs,
       volumeKeyframes: rightVolKfs,
+      animatedProps: rightAnim,
+      appliedEffects: (clip.appliedEffects ?? []).map((fx) => ({
+        ...fx,
+        id: uid(`fx-${fx.type}`),
+        params: { ...fx.params },
+      })),
       transitionIn: { type: 'none', duration: 0 },
     });
   }
@@ -737,7 +779,16 @@ export function opUpsertKeyframe(
         existing.push({ time: t, value: clampedVal });
       }
       existing.sort((a, b) => a.time - b.time);
-      return { ...c, [field]: existing };
+      const nextAnim: AnimatedTrackMap = {
+        ...(c.animatedProps ?? {}),
+        [property]: existing.map((pt, idx) => ({
+          id: `${property}-${idx}-${pt.time}`,
+          time: pt.time,
+          value: pt.value,
+          interpolation: pt.interpolation ?? 'linear',
+        })),
+      };
+      return { ...c, [field]: existing, animatedProps: nextAnim };
     }),
   };
 }
@@ -753,7 +804,19 @@ export function opDeleteKeyframe(
     clips: state.clips.map((c) => {
       if (c.id !== clipId) return c;
       const field = property === 'opacity' ? 'opacityKeyframes' : 'volumeKeyframes';
-      return { ...c, [field]: c[field].filter((_, i) => i !== index) };
+      const remaining = c[field].filter((_, i) => i !== index);
+      const nextAnim: AnimatedTrackMap = { ...(c.animatedProps ?? {}) };
+      if (remaining.length > 0) {
+        nextAnim[property] = remaining.map((pt, idx) => ({
+          id: `${property}-${idx}-${pt.time}`,
+          time: pt.time,
+          value: pt.value,
+          interpolation: pt.interpolation ?? 'linear',
+        }));
+      } else {
+        delete nextAnim[property];
+      }
+      return { ...c, [field]: remaining, animatedProps: nextAnim };
     }),
   };
 }
@@ -788,6 +851,10 @@ export function opAddTitleClip(
     transitionOut: { type: 'cross_dissolve', duration: 0.25 },
     labelColor: 'rose',
     disabled: false,
+    fixedVideo: createDefaultFixedVideo(),
+    fixedAudio: createDefaultFixedAudio(),
+    animatedProps: {},
+    appliedEffects: [],
     titleStyle: {
       text,
       position: 'bottom-center',
@@ -795,6 +862,22 @@ export function opAddTitleClip(
       color: '#ffffff',
       opacity: 0.95,
       boxBg: true,
+      fontFamily: 'Segoe UI',
+      fontWeight: 700,
+      letterSpacing: 0,
+      lineHeight: 1.25,
+      align: 'center',
+      strokeEnabled: false,
+      strokeColor: '#000000',
+      strokeWidth: 2,
+      shadowEnabled: false,
+      shadowColor: '#000000',
+      shadowBlur: 8,
+      shadowOffsetX: 2,
+      shadowOffsetY: 3,
+      boxColor: '#000000',
+      boxOpacity: 0.55,
+      boxPadding: 10,
     },
   };
 
@@ -905,6 +988,719 @@ export function opApplyTransition(
         ...(edge === 'in' || edge === 'both' ? { transitionIn: trans } : {}),
         ...(edge === 'out' || edge === 'both' ? { transitionOut: trans } : {}),
       };
+    }),
+  };
+}
+
+/* ==================== PREMIERE PRO EFFECT CONTROLS OPERATIONS ==================== */
+
+function syncLegacyKeyframeMirrors(
+  clip: TimelineClip,
+  propPath: string,
+  list: PropertyKeyframe[]
+): TimelineClip {
+  const nextAnim: AnimatedTrackMap = { ...(clip.animatedProps ?? {}) };
+  if (list.length > 0) {
+    nextAnim[propPath] = [...list].sort((a, b) => a.time - b.time);
+  } else {
+    delete nextAnim[propPath];
+  }
+
+  let nextOpacityKfs = clip.opacityKeyframes;
+  let nextVolumeKfs = clip.volumeKeyframes;
+  if (propPath === 'opacity') {
+    nextOpacityKfs = (nextAnim.opacity ?? []).map((k) => ({
+      time: k.time,
+      value: k.value,
+      interpolation: k.interpolation,
+    }));
+  } else if (propPath === 'volume') {
+    nextVolumeKfs = (nextAnim.volume ?? []).map((k) => ({
+      time: k.time,
+      value: k.value,
+      interpolation: k.interpolation,
+    }));
+  }
+
+  return {
+    ...clip,
+    animatedProps: nextAnim,
+    opacityKeyframes: nextOpacityKfs,
+    volumeKeyframes: nextVolumeKfs,
+  };
+}
+
+export function getClipFixedVideo(clip: TimelineClip): FixedVideoEffects {
+  return { ...createDefaultFixedVideo(), ...(clip.fixedVideo ?? {}) };
+}
+
+export function getClipFixedAudio(clip: TimelineClip): FixedAudioEffects {
+  return { ...createDefaultFixedAudio(), ...(clip.fixedAudio ?? {}) };
+}
+
+/** Toggle Animation Stopwatch (⏱): enables keyframes at current time, or clears all keyframes */
+export function opToggleStopwatch(
+  state: SequenceState,
+  clipId: string,
+  propPath: string,
+  localTime: number,
+  currentValue: number
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const existing =
+        c.animatedProps?.[propPath] ??
+        (propPath === 'opacity' && c.opacityKeyframes.length > 0
+          ? c.opacityKeyframes.map((k, i) => ({
+              id: `op-${i}`,
+              time: k.time,
+              value: k.value,
+              interpolation: k.interpolation ?? ('linear' as KeyframeInterpolation),
+            }))
+          : propPath === 'volume' && c.volumeKeyframes.length > 0
+          ? c.volumeKeyframes.map((k, i) => ({
+              id: `vol-${i}`,
+              time: k.time,
+              value: k.value,
+              interpolation: k.interpolation ?? ('linear' as KeyframeInterpolation),
+            }))
+          : []);
+
+      if (existing.length > 0) {
+        return syncLegacyKeyframeMirrors(c, propPath, []);
+      }
+      const dur = getClipDuration(c);
+      const t = Number(Math.max(0, Math.min(dur, localTime)).toFixed(3));
+      const pt: PropertyKeyframe = {
+        id: uid('kf'),
+        time: t,
+        value: Number(currentValue.toFixed(3)),
+        interpolation: 'linear',
+      };
+      return syncLegacyKeyframeMirrors(c, propPath, [pt]);
+    }),
+  };
+}
+
+export function opUpsertPropertyKeyframe(
+  state: SequenceState,
+  clipId: string,
+  propPath: string,
+  localTime: number,
+  value: number,
+  interpolation?: KeyframeInterpolation
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const dur = getClipDuration(c);
+      const t = Number(Math.max(0, Math.min(dur, localTime)).toFixed(3));
+      const existing = [...(c.animatedProps?.[propPath] ?? [])];
+      const nearIdx = existing.findIndex((k) => Math.abs(k.time - t) < 0.05);
+      if (nearIdx >= 0) {
+        existing[nearIdx] = {
+          ...existing[nearIdx],
+          time: t,
+          value: Number(value.toFixed(3)),
+          ...(interpolation ? { interpolation } : {}),
+        };
+      } else {
+        existing.push({
+          id: uid('kf'),
+          time: t,
+          value: Number(value.toFixed(3)),
+          interpolation: interpolation ?? 'linear',
+        });
+      }
+      return syncLegacyKeyframeMirrors(c, propPath, existing);
+    }),
+  };
+}
+
+export function opDeletePropertyKeyframe(
+  state: SequenceState,
+  clipId: string,
+  propPath: string,
+  keyframeId: string
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const existing = c.animatedProps?.[propPath] ?? [];
+      return syncLegacyKeyframeMirrors(
+        c,
+        propPath,
+        existing.filter((k) => k.id !== keyframeId)
+      );
+    }),
+  };
+}
+
+export function opSetKeyframeInterpolation(
+  state: SequenceState,
+  clipId: string,
+  propPath: string,
+  keyframeId: string,
+  interpolation: KeyframeInterpolation
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const existing = c.animatedProps?.[propPath] ?? [];
+      return syncLegacyKeyframeMirrors(
+        c,
+        propPath,
+        existing.map((k) => (k.id === keyframeId ? { ...k, interpolation } : k))
+      );
+    }),
+  };
+}
+
+export function opMovePropertyKeyframe(
+  state: SequenceState,
+  clipId: string,
+  propPath: string,
+  keyframeId: string,
+  newTime: number,
+  newValue?: number
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const dur = getClipDuration(c);
+      const t = Number(Math.max(0, Math.min(dur, newTime)).toFixed(3));
+      const existing = c.animatedProps?.[propPath] ?? [];
+      return syncLegacyKeyframeMirrors(
+        c,
+        propPath,
+        existing.map((k) =>
+          k.id === keyframeId
+            ? {
+                ...k,
+                time: t,
+                value: newValue !== undefined ? Number(newValue.toFixed(3)) : k.value,
+              }
+            : k
+        )
+      );
+    }),
+  };
+}
+
+export function opUpdateFixedVideo(
+  state: SequenceState,
+  clipId: string,
+  patch: Partial<FixedVideoEffects>
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return { ...c, fixedVideo: { ...getClipFixedVideo(c), ...patch } };
+    }),
+  };
+}
+
+export function opUpdateFixedAudio(
+  state: SequenceState,
+  clipId: string,
+  patch: Partial<FixedAudioEffects>
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return { ...c, fixedAudio: { ...getClipFixedAudio(c), ...patch } };
+    }),
+  };
+}
+
+export function opResetFixedEffect(
+  state: SequenceState,
+  clipId: string,
+  section: 'motion' | 'opacity' | 'time' | 'volume' | 'channelVolume' | 'panner'
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const nextAnim: AnimatedTrackMap = { ...(c.animatedProps ?? {}) };
+      const fv = getClipFixedVideo(c);
+      const fa = getClipFixedAudio(c);
+      const defV = createDefaultFixedVideo();
+      const defA = createDefaultFixedAudio();
+
+      if (section === 'motion') {
+        for (const k of ['motion.posX', 'motion.posY', 'motion.scale', 'motion.scaleWidth', 'motion.rotation', 'motion.anchorX', 'motion.anchorY']) {
+          delete nextAnim[k];
+        }
+        return {
+          ...c,
+          transform: { scale: 100, posX: 0, posY: 0, rotate: 0, flipH: false, flipV: false },
+          fixedVideo: {
+            ...fv,
+            motionEnabled: true,
+            uniformScale: true,
+            scaleWidth: 100,
+            rotation: 0,
+            anchorX: 0,
+            anchorY: 0,
+          },
+          animatedProps: nextAnim,
+        };
+      }
+      if (section === 'opacity') {
+        delete nextAnim.opacity;
+        return {
+          ...c,
+          opacity: 100,
+          opacityKeyframes: [],
+          fixedVideo: {
+            ...fv,
+            opacityEnabled: true,
+            blendMode: 'normal',
+            mask: defV.mask,
+          },
+          animatedProps: nextAnim,
+        };
+      }
+      if (section === 'time') {
+        return { ...c, speed: 1, fixedVideo: { ...fv, reverseSpeed: false } };
+      }
+      if (section === 'volume') {
+        delete nextAnim.volume;
+        return {
+          ...c,
+          volumeDb: 0,
+          volumeKeyframes: [],
+          fixedAudio: { ...fa, volumeEnabled: true },
+          animatedProps: nextAnim,
+        };
+      }
+      if (section === 'channelVolume') {
+        delete nextAnim['audio.leftDb'];
+        delete nextAnim['audio.rightDb'];
+        return {
+          ...c,
+          fixedAudio: {
+            ...fa,
+            channelVolumeEnabled: true,
+            leftDb: defA.leftDb,
+            rightDb: defA.rightDb,
+          },
+          animatedProps: nextAnim,
+        };
+      }
+      delete nextAnim['audio.balance'];
+      return {
+        ...c,
+        fixedAudio: { ...fa, pannerEnabled: true, balance: 0 },
+        animatedProps: nextAnim,
+      };
+    }),
+  };
+}
+
+/**
+ * Sets a fixed clip parameter smartly: updates/inserts keyframe at localTime if Stopwatch is ON,
+ * otherwise updates the clip's base value directly.
+ */
+export function opSetClipParamSmart(
+  state: SequenceState,
+  clipId: string,
+  propPath: string,
+  localTime: number,
+  value: number
+): SequenceState {
+  const target = state.clips.find((c) => c.id === clipId);
+  if (!target) return state;
+
+  const hasKeyframes =
+    (target.animatedProps?.[propPath]?.length ?? 0) > 0 ||
+    (propPath === 'opacity' && target.opacityKeyframes.length > 0) ||
+    (propPath === 'volume' && target.volumeKeyframes.length > 0);
+
+  // Always update base value too when no keyframes exist, OR update keyframe when stopwatch is active
+  let nextState = state;
+  if (hasKeyframes) {
+    nextState = opUpsertPropertyKeyframe(state, clipId, propPath, localTime, value);
+  }
+
+  return {
+    ...nextState,
+    clips: nextState.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      if (hasKeyframes) return c;
+      const fv = getClipFixedVideo(c);
+      const fa = getClipFixedAudio(c);
+      switch (propPath) {
+        case 'motion.posX':
+          return { ...c, transform: { ...c.transform, posX: value } };
+        case 'motion.posY':
+          return { ...c, transform: { ...c.transform, posY: value } };
+        case 'motion.scale':
+          return {
+            ...c,
+            transform: { ...c.transform, scale: value },
+            fixedVideo: fv.uniformScale ? { ...fv, scaleWidth: value } : fv,
+          };
+        case 'motion.scaleWidth':
+          return { ...c, fixedVideo: { ...fv, scaleWidth: value } };
+        case 'motion.rotation':
+          return { ...c, fixedVideo: { ...fv, rotation: value } };
+        case 'motion.anchorX':
+          return { ...c, fixedVideo: { ...fv, anchorX: value } };
+        case 'motion.anchorY':
+          return { ...c, fixedVideo: { ...fv, anchorY: value } };
+        case 'opacity':
+          return { ...c, opacity: Math.max(0, Math.min(100, value)) };
+        case 'volume':
+          return { ...c, volumeDb: Math.max(-48, Math.min(12, value)) };
+        case 'audio.leftDb':
+          return { ...c, fixedAudio: { ...fa, leftDb: Math.max(-48, Math.min(12, value)) } };
+        case 'audio.rightDb':
+          return { ...c, fixedAudio: { ...fa, rightDb: Math.max(-48, Math.min(12, value)) } };
+        case 'audio.balance':
+          return { ...c, fixedAudio: { ...fa, balance: Math.max(-100, Math.min(100, value)) } };
+        default:
+          return c;
+      }
+    }),
+  };
+}
+
+export function opAddAppliedEffect(
+  state: SequenceState,
+  clipId: string,
+  effectOrType: AppliedEffectType | AppliedEffectInstance
+): SequenceState {
+  const inst =
+    typeof effectOrType === 'string'
+      ? createEffectInstance(effectOrType)
+      : { ...effectOrType, id: uid(`fx-${effectOrType.type}`), params: { ...effectOrType.params } };
+
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      // Only allow video FX on video/text clips and audio FX on audio clips
+      if (inst.category === 'video' && c.kind === 'audio') return c;
+      if (inst.category === 'audio' && c.kind !== 'audio') return c;
+      return {
+        ...c,
+        appliedEffects: [...(c.appliedEffects ?? []), inst],
+      };
+    }),
+  };
+}
+
+export function opUpdateAppliedEffectParam(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string,
+  paramKey: string,
+  value: number | string | boolean,
+  localTime?: number
+): SequenceState {
+  const propPath = `fx:${instanceId}.${paramKey}`;
+  const target = state.clips.find((c) => c.id === clipId);
+  const isAnimated =
+    typeof value === 'number' &&
+    localTime !== undefined &&
+    (target?.animatedProps?.[propPath]?.length ?? 0) > 0;
+
+  if (isAnimated && typeof value === 'number' && localTime !== undefined) {
+    return opUpsertPropertyKeyframe(state, clipId, propPath, localTime, value);
+  }
+
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return {
+        ...c,
+        appliedEffects: (c.appliedEffects ?? []).map((fx) =>
+          fx.id === instanceId ? { ...fx, params: { ...fx.params, [paramKey]: value } } : fx
+        ),
+      };
+    }),
+  };
+}
+
+export function opUpdateAppliedEffectParamsBatch(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string,
+  patch: Record<string, number | string | boolean>
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return {
+        ...c,
+        appliedEffects: (c.appliedEffects ?? []).map((fx) =>
+          fx.id === instanceId ? { ...fx, params: { ...fx.params, ...patch } } : fx
+        ),
+      };
+    }),
+  };
+}
+
+export function opToggleAppliedEffectBypass(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return {
+        ...c,
+        appliedEffects: (c.appliedEffects ?? []).map((fx) =>
+          fx.id === instanceId ? { ...fx, enabled: !fx.enabled } : fx
+        ),
+      };
+    }),
+  };
+}
+
+export function opToggleAppliedEffectCollapsed(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return {
+        ...c,
+        appliedEffects: (c.appliedEffects ?? []).map((fx) =>
+          fx.id === instanceId ? { ...fx, collapsed: !fx.collapsed } : fx
+        ),
+      };
+    }),
+  };
+}
+
+export function opReorderAppliedEffect(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string,
+  targetIndex: number
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const list = [...(c.appliedEffects ?? [])];
+      const fromIdx = list.findIndex((fx) => fx.id === instanceId);
+      if (fromIdx < 0 || fromIdx === targetIndex) return c;
+      const clampedTarget = Math.max(0, Math.min(list.length - 1, targetIndex));
+      const [item] = list.splice(fromIdx, 1);
+      list.splice(clampedTarget, 0, item);
+      return { ...c, appliedEffects: list };
+    }),
+  };
+}
+
+export function opDuplicateAppliedEffect(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const list = [...(c.appliedEffects ?? [])];
+      const idx = list.findIndex((fx) => fx.id === instanceId);
+      if (idx < 0) return c;
+      const orig = list[idx];
+      const clone: AppliedEffectInstance = {
+        ...orig,
+        id: uid(`fx-${orig.type}`),
+        params: { ...orig.params },
+      };
+      list.splice(idx + 1, 0, clone);
+      return { ...c, appliedEffects: list };
+    }),
+  };
+}
+
+export function opResetAppliedEffect(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const nextAnim: AnimatedTrackMap = { ...(c.animatedProps ?? {}) };
+      for (const k of Object.keys(nextAnim)) {
+        if (k.startsWith(`fx:${instanceId}.`)) delete nextAnim[k];
+      }
+      return {
+        ...c,
+        animatedProps: nextAnim,
+        appliedEffects: (c.appliedEffects ?? []).map((fx) => {
+          if (fx.id !== instanceId) return fx;
+          const def = getEffectCatalogEntry(fx.type).defaults;
+          return { ...fx, enabled: true, params: { ...def } };
+        }),
+      };
+    }),
+  };
+}
+
+export function opRemoveAppliedEffect(
+  state: SequenceState,
+  clipId: string,
+  instanceId: string
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (c.id !== clipId) return c;
+      const nextAnim: AnimatedTrackMap = { ...(c.animatedProps ?? {}) };
+      for (const k of Object.keys(nextAnim)) {
+        if (k.startsWith(`fx:${instanceId}.`)) delete nextAnim[k];
+      }
+      return {
+        ...c,
+        animatedProps: nextAnim,
+        appliedEffects: (c.appliedEffects ?? []).filter((fx) => fx.id !== instanceId),
+      };
+    }),
+  };
+}
+
+/** Paste Attributes (Ctrl+Alt+V) from sourceClip onto one or more target clips */
+export function opPasteClipAttributes(
+  state: SequenceState,
+  targetClipIds: string[],
+  sourceClip: TimelineClip,
+  mask: PasteAttributesMask
+): SequenceState {
+  const idSet = new Set(targetClipIds);
+  const srcDur = Math.max(0.05, getClipDuration(sourceClip));
+  const srcFv = getClipFixedVideo(sourceClip);
+  const srcFa = getClipFixedAudio(sourceClip);
+
+  return {
+    ...state,
+    clips: state.clips.map((c) => {
+      if (!idSet.has(c.id)) return c;
+      const dstDur = Math.max(0.05, getClipDuration(c));
+      const timeScale = mask.scaleAttributeTimes ? dstDur / srcDur : 1;
+      const remapKfs = (kfs: PropertyKeyframe[] | undefined) =>
+        (kfs ?? []).map((k) => ({
+          ...k,
+          id: uid('kf'),
+          time: Number(Math.max(0, Math.min(dstDur, k.time * timeScale)).toFixed(3)),
+        }));
+
+      let next = { ...c };
+      const nextAnim: AnimatedTrackMap = { ...(c.animatedProps ?? {}) };
+      const nextFv = getClipFixedVideo(c);
+      const nextFa = getClipFixedAudio(c);
+
+      if (mask.motion && c.kind !== 'audio') {
+        next.transform = { ...sourceClip.transform };
+        next.fixedVideo = {
+          ...nextFv,
+          motionEnabled: srcFv.motionEnabled,
+          uniformScale: srcFv.uniformScale,
+          scaleWidth: srcFv.scaleWidth,
+          rotation: srcFv.rotation,
+          anchorX: srcFv.anchorX,
+          anchorY: srcFv.anchorY,
+        };
+        for (const k of ['motion.posX', 'motion.posY', 'motion.scale', 'motion.scaleWidth', 'motion.rotation', 'motion.anchorX', 'motion.anchorY']) {
+          if (sourceClip.animatedProps?.[k]) nextAnim[k] = remapKfs(sourceClip.animatedProps[k]);
+        }
+      }
+
+      if (mask.opacity && c.kind !== 'audio') {
+        next.opacity = sourceClip.opacity;
+        next.fixedVideo = {
+          ...(next.fixedVideo ?? nextFv),
+          opacityEnabled: srcFv.opacityEnabled,
+          blendMode: srcFv.blendMode,
+          mask: { ...srcFv.mask },
+        };
+        const opList = remapKfs(sourceClip.animatedProps?.opacity);
+        if (opList.length > 0) {
+          nextAnim.opacity = opList;
+          next.opacityKeyframes = opList.map((k) => ({
+            time: k.time,
+            value: k.value,
+            interpolation: k.interpolation,
+          }));
+        }
+      }
+
+      if (mask.speed) {
+        next.speed = sourceClip.speed;
+      }
+
+      if (mask.volumeAndPanner && c.kind === 'audio') {
+        next.volumeDb = sourceClip.volumeDb;
+        next.fixedAudio = { ...nextFa, ...srcFa };
+        const volList = remapKfs(sourceClip.animatedProps?.volume);
+        if (volList.length > 0) {
+          nextAnim.volume = volList;
+          next.volumeKeyframes = volList.map((k) => ({
+            time: k.time,
+            value: k.value,
+            interpolation: k.interpolation,
+          }));
+        }
+        for (const k of ['audio.leftDb', 'audio.rightDb', 'audio.balance']) {
+          if (sourceClip.animatedProps?.[k]) nextAnim[k] = remapKfs(sourceClip.animatedProps[k]);
+        }
+      }
+
+      const existingFx = [...(c.appliedEffects ?? [])];
+      if (mask.videoEffects && c.kind !== 'audio') {
+        for (const fx of sourceClip.appliedEffects ?? []) {
+          if (fx.category !== 'video') continue;
+          const newFxId = uid(`fx-${fx.type}`);
+          existingFx.push({ ...fx, id: newFxId, params: { ...fx.params } });
+          for (const [ak, aList] of Object.entries(sourceClip.animatedProps ?? {})) {
+            if (ak.startsWith(`fx:${fx.id}.`)) {
+              const suffix = ak.slice(`fx:${fx.id}.`.length);
+              nextAnim[`fx:${newFxId}.${suffix}`] = remapKfs(aList);
+            }
+          }
+        }
+      }
+      if (mask.audioEffects && c.kind === 'audio') {
+        for (const fx of sourceClip.appliedEffects ?? []) {
+          if (fx.category !== 'audio') continue;
+          const newFxId = uid(`fx-${fx.type}`);
+          existingFx.push({ ...fx, id: newFxId, params: { ...fx.params } });
+          for (const [ak, aList] of Object.entries(sourceClip.animatedProps ?? {})) {
+            if (ak.startsWith(`fx:${fx.id}.`)) {
+              const suffix = ak.slice(`fx:${fx.id}.`.length);
+              nextAnim[`fx:${newFxId}.${suffix}`] = remapKfs(aList);
+            }
+          }
+        }
+      }
+
+      next.appliedEffects = existingFx;
+      next.animatedProps = nextAnim;
+      return next;
     }),
   };
 }

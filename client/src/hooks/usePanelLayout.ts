@@ -6,11 +6,11 @@ export interface PanelLayoutState {
   timelineHeight: number;
 }
 
-const STORAGE_KEY = 'mp4studio_pr_layout_v2';
+const STORAGE_KEY = 'mp4studio_pr_layout_v3';
 
 const DEFAULT_LAYOUT: PanelLayoutState = {
-  leftWidth: 295,
-  rightWidth: 345,
+  leftWidth: 370,
+  rightWidth: 330,
   timelineHeight: 296,
 };
 

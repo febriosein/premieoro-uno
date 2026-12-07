@@ -7,6 +7,8 @@ import { ExportPanel } from './components/ExportPanel';
 import { JobProgressAndResult } from './components/JobProgressAndResult';
 import { SubtitleAiPanel } from './components/SubtitleAiPanel';
 import { EffectControlsPanel } from './components/premiere/EffectControlsPanel';
+import { EffectsBrowserPanel } from './components/premiere/EffectsBrowserPanel';
+import { PasteAttributesModal } from './components/premiere/PasteAttributesModal';
 import { PremiereStatusBar } from './components/premiere/PremiereStatusBar';
 import { PremiereTimeline } from './components/premiere/PremiereTimeline';
 import {
@@ -50,6 +52,11 @@ import {
   saveCustomPreset,
 } from './lib/customPresets';
 import {
+  deleteEffectPreset,
+  loadEffectPresets,
+  saveEffectPreset,
+} from './lib/effectPresets';
+import {
   notifyConversionDone,
   requestDesktopNotificationPermission,
   updateTabProgressTitle,
@@ -59,14 +66,24 @@ import {
   buildClipsForMedia,
   createEmptySequenceState,
   createSequenceForFirstMedia,
+  getClipDuration,
   getClipEnd,
+  getClipFixedVideo,
+  opAddAppliedEffect,
   opAddTitleClip,
   opApplyTransition,
   opDeleteClips,
+  opPasteClipAttributes,
   opRazorSplit,
+  opSetClipParamSmart,
+  opUpdateFixedVideo,
   useSequenceStore,
 } from './state/sequenceStore';
-import type { PremiereToolId } from './types/sequence';
+import type {
+  PremiereToolId,
+  SavedEffectPreset,
+  TimelineClip,
+} from './types/sequence';
 import type {
   BatchItem,
   HardwareEncoderInfo,
@@ -82,7 +99,7 @@ import type {
   WhisperStatus,
 } from './types/video';
 
-type LeftDockTab = 'project' | 'effects';
+type LeftDockTab = 'project' | 'effects' | 'fx_browser';
 type RightDockTab = 'presets' | 'captions' | 'export';
 type FocusedPanel = 'left' | 'monitor' | 'right' | 'timeline';
 
@@ -106,6 +123,14 @@ export function App() {
   const [showSilenceDrawer, setShowSilenceDrawer] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showResultModal, setShowResultModal] = useState(false);
+  const [motionOverlayActive, setMotionOverlayActive] = useState(false);
+  const [maskOverlayActive, setMaskOverlayActive] = useState(false);
+  const [globalFxMuted, setGlobalFxMuted] = useState(false);
+  const [copiedAttributesClip, setCopiedAttributesClip] = useState<TimelineClip | null>(null);
+  const [showPasteAttributesModal, setShowPasteAttributesModal] = useState(false);
+  const [savedEffectPresets, setSavedEffectPresets] = useState<SavedEffectPreset[]>(() =>
+    loadEffectPresets()
+  );
   const [zoomFitSignal, setZoomFitSignal] = useState(0);
   const [zoomDeltaSignal, setZoomDeltaSignal] = useState({ seq: 0, factor: 1 });
 
@@ -148,7 +173,7 @@ export function App() {
     playInToOut,
     shuttleForward,
     shuttleReverse,
-  } = useSequencePlayback(sequence);
+  } = useSequencePlayback(sequence, globalFxMuted);
 
   // System capabilities & history
   const [platformPresets, setPlatformPresets] = useState<PlatformPreset[]>([]);
@@ -539,6 +564,13 @@ export function App() {
       if (mod && key === 'c' && selectedClipIds.length > 0) {
         e.preventDefault();
         copyClips(selectedClipIds);
+        const firstClip = sequence.clips.find((c) => c.id === selectedClipIds[0]);
+        if (firstClip) setCopiedAttributesClip(firstClip);
+        return;
+      }
+      if (mod && e.altKey && key === 'v' && copiedAttributesClip && selectedClipIds.length > 0 && !isConvertingActive) {
+        e.preventDefault();
+        setShowPasteAttributesModal(true);
         return;
       }
       if (mod && key === 'x' && selectedClipIds.length > 0 && !isConvertingActive) {
@@ -704,6 +736,7 @@ export function App() {
     addMarker,
     clearWorkArea,
     commitSequence,
+    copiedAttributesClip,
     copyClips,
     currentTime,
     handleFilesSelected,
@@ -719,7 +752,7 @@ export function App() {
     redo,
     seek,
     selectedClipIds,
-    sequence.clips.length,
+    sequence.clips,
     shuttleForward,
     shuttleReverse,
     togglePlayPause,
@@ -1109,6 +1142,12 @@ export function App() {
                     label="Effect Controls"
                     onClick={() => setLeftTab('effects')}
                   />
+                  <DockTab
+                    active={leftTab === 'fx_browser'}
+                    focused={focusedPanel === 'left'}
+                    label="Effects"
+                    onClick={() => setLeftTab('fx_browser')}
+                  />
                 </div>
 
                 {leftTab === 'project' ? (
@@ -1129,32 +1168,76 @@ export function App() {
                     onConvertAllBatch={() => void handleConvertAllBatch()}
                     onOpenSessionJob={handleOpenSessionHistoryJob}
                   />
+                ) : leftTab === 'fx_browser' ? (
+                  <EffectsBrowserPanel
+                    hasSelectedClip={Boolean(selectedClip)}
+                    selectedClipKind={selectedClip?.kind ?? null}
+                    savedPresets={savedEffectPresets}
+                    disabled={isConvertingActive}
+                    onApplyEffect={(fxType) => {
+                      if (!selectedClip) return;
+                      commitSequence((prev) => opAddAppliedEffect(prev, selectedClip.id, fxType));
+                      setLeftTab('effects');
+                    }}
+                    onApplyTransition={(trType) => {
+                      if (!selectedClip) return;
+                      commitSequence((prev) =>
+                        opApplyTransition(prev, selectedClipIds, 'both', trType, 0.5)
+                      );
+                    }}
+                    onApplyPreset={(preset) => {
+                      if (!selectedClip) return;
+                      commitSequence((prev) => {
+                        let next = prev;
+                        for (const fx of preset.appliedEffects) {
+                          next = opAddAppliedEffect(next, selectedClip.id, fx);
+                        }
+                        if (preset.fixedVideo && selectedClip.kind !== 'audio') {
+                          next = opUpdateFixedVideo(next, selectedClip.id, preset.fixedVideo);
+                        }
+                        return next;
+                      });
+                      setLeftTab('effects');
+                    }}
+                    onDeletePreset={(id) => setSavedEffectPresets(deleteEffectPreset(id))}
+                  />
                 ) : (
                   <EffectControlsPanel
                     primaryMeta={primaryMeta}
                     settings={sequence.settings}
                     selectedClip={selectedClip}
+                    currentTime={currentTime}
                     resolvedWidth={plan?.outputWidth ?? primaryMeta?.displayWidth ?? 0}
                     resolvedHeight={plan?.outputHeight ?? primaryMeta?.displayHeight ?? 0}
                     detectedCrop={activeAnalysis?.detectedCrop ?? null}
+                    motionOverlayActive={motionOverlayActive}
+                    maskOverlayActive={maskOverlayActive}
+                    hasCopiedAttributes={Boolean(copiedAttributesClip)}
                     disabled={isConvertingActive}
+                    onSeek={seek}
+                    onToggleMotionOverlay={setMotionOverlayActive}
+                    onToggleMaskOverlay={setMaskOverlayActive}
+                    onCopyClipAttributes={(c) => setCopiedAttributesClip(c)}
+                    onOpenPasteAttributes={() => setShowPasteAttributesModal(true)}
+                    onSaveEffectPreset={(c, name) => {
+                      const updated = saveEffectPreset({
+                        name,
+                        category: c.kind === 'audio' ? 'audio' : 'video',
+                        fixedVideo: c.fixedVideo,
+                        transform: c.transform,
+                        fixedAudio: c.fixedAudio,
+                        appliedEffects: c.appliedEffects ?? [],
+                      });
+                      setSavedEffectPresets(updated);
+                    }}
+                    onCommitSequence={commitSequence}
+                    onReplaceSilent={replaceSequenceSilent}
                     onUpdateSelectedClip={(patch) => {
                       if (!selectedClip) return;
                       commitSequence((prev) => ({
                         ...prev,
                         clips: prev.clips.map((c) =>
                           c.id === selectedClip.id ? { ...c, ...patch } : c
-                        ),
-                      }));
-                    }}
-                    onUpdateSelectedClipTransform={(patch) => {
-                      if (!selectedClip) return;
-                      commitSequence((prev) => ({
-                        ...prev,
-                        clips: prev.clips.map((c) =>
-                          c.id === selectedClip.id
-                            ? { ...c, transform: { ...c.transform, ...patch } }
-                            : c
                         ),
                       }));
                     }}
@@ -1231,6 +1314,7 @@ export function App() {
               v2VideoRef={v2VideoRef}
               primaryMeta={primaryMeta}
               sequence={sequence}
+              selectedClip={selectedClip}
               v1Layer={activeLayers.v1Layer}
               v2Layer={activeLayers.v2Layer}
               activeTitles={activeLayers.activeTitles}
@@ -1240,6 +1324,9 @@ export function App() {
               isPlaying={isPlaying}
               loopPlayback={loopPlayback}
               activeTool={activeTool}
+              globalFxMuted={globalFxMuted}
+              motionOverlayActive={motionOverlayActive}
+              maskOverlayActive={maskOverlayActive}
               isUploading={isUploading}
               uploadPercent={uploadPercent}
               isGeneratingSample={isGeneratingSample}
@@ -1251,6 +1338,7 @@ export function App() {
               onTogglePlayPause={togglePlayPause}
               onPlayInToOut={playInToOut}
               onToggleLoop={() => setLoopPlayback((v) => !v)}
+              onToggleGlobalFxMute={() => setGlobalFxMuted((v) => !v)}
               onStepFrame={(dir) => {
                 seek(currentTime + dir / Math.max(10, primaryMeta?.fps || 30));
               }}
@@ -1265,6 +1353,64 @@ export function App() {
                     crop: { ...prev.settings.crop, ...patch },
                   },
                 }));
+              }}
+              onUpdateSelectedMotion={(patch, commit) => {
+                if (!selectedClip) return;
+                const localT = Math.max(
+                  0,
+                  Math.min(getClipDuration(selectedClip), currentTime - selectedClip.timelineStart)
+                );
+                const fn = commit ? commitSequence : replaceSequenceSilent;
+                fn((prev) => {
+                  let next = prev;
+                  if (patch.posX !== undefined) {
+                    next = opSetClipParamSmart(next, selectedClip.id, 'motion.posX', localT, patch.posX);
+                  }
+                  if (patch.posY !== undefined) {
+                    next = opSetClipParamSmart(next, selectedClip.id, 'motion.posY', localT, patch.posY);
+                  }
+                  if (patch.scale !== undefined) {
+                    next = opSetClipParamSmart(next, selectedClip.id, 'motion.scale', localT, patch.scale);
+                  }
+                  if (patch.scaleWidth !== undefined) {
+                    next = opUpdateFixedVideo(next, selectedClip.id, { uniformScale: false });
+                    next = opSetClipParamSmart(
+                      next,
+                      selectedClip.id,
+                      'motion.scaleWidth',
+                      localT,
+                      patch.scaleWidth
+                    );
+                  }
+                  if (patch.rotation !== undefined) {
+                    next = opSetClipParamSmart(
+                      next,
+                      selectedClip.id,
+                      'motion.rotation',
+                      localT,
+                      patch.rotation
+                    );
+                  }
+                  if (patch.anchorX !== undefined) {
+                    next = opSetClipParamSmart(next, selectedClip.id, 'motion.anchorX', localT, patch.anchorX);
+                  }
+                  if (patch.anchorY !== undefined) {
+                    next = opSetClipParamSmart(next, selectedClip.id, 'motion.anchorY', localT, patch.anchorY);
+                  }
+                  return next;
+                });
+              }}
+              onUpdateSelectedMask={(patch, commit) => {
+                if (!selectedClip) return;
+                const fn = commit ? commitSequence : replaceSequenceSilent;
+                fn((prev) => {
+                  const cur = prev.clips.find((c) => c.id === selectedClip.id);
+                  if (!cur) return prev;
+                  const fv = getClipFixedVideo(cur);
+                  return opUpdateFixedVideo(prev, selectedClip.id, {
+                    mask: { ...fv.mask, ...patch },
+                  });
+                });
               }}
               onAddTitleAtPlayhead={handleAddTitleAtPlayhead}
               onSnapshot={(mode) => void handleSnapshot(mode)}
@@ -1561,6 +1707,7 @@ export function App() {
               showSilenceDrawer={showSilenceDrawer}
               audioLevels={audioLevels}
               hasClipboard={hasClipboard}
+              hasCopiedAttributes={Boolean(copiedAttributesClip)}
               isFocused={focusedPanel === 'timeline'}
               disabled={isConvertingActive}
               zoomFitSignal={zoomFitSignal}
@@ -1569,7 +1716,10 @@ export function App() {
               onSeek={seek}
               onSelectClips={(ids) => {
                 setSelectedClipIds(ids);
-                if (ids.length > 0) {
+                if (ids.length === 0) {
+                  setMotionOverlayActive(false);
+                  setMaskOverlayActive(false);
+                } else {
                   const first = sequence.clips.find((c) => c.id === ids[0]);
                   if (first?.kind === 'text' || ids[0].startsWith('title-')) {
                     setLeftTab('effects');
@@ -1579,11 +1729,16 @@ export function App() {
               onSelectTool={setActiveTool}
               onCommitSequence={commitSequence}
               onReplaceSilent={replaceSequenceSilent}
-              onCopyClips={copyClips}
+              onCopyClips={(ids) => {
+                copyClips(ids);
+                const first = sequence.clips.find((c) => c.id === ids[0]);
+                if (first) setCopiedAttributesClip(first);
+              }}
               onPasteAtPlayhead={() => {
                 const pasted = pasteClipsAt(currentTime);
                 if (pasted.length > 0) setSelectedClipIds(pasted);
               }}
+              onOpenPasteAttributes={() => setShowPasteAttributesModal(true)}
               onAddMarkerAtPlayhead={() => addMarker(currentTime)}
               onDropBinMedia={handleDropBinMedia}
               onToggleSilenceDrawer={() => setShowSilenceDrawer((v) => !v)}
@@ -1635,6 +1790,20 @@ export function App() {
         />
       )}
 
+      {/* Paste Attributes Modal (Ctrl+Alt+V) */}
+      <PasteAttributesModal
+        open={showPasteAttributesModal}
+        sourceClip={copiedAttributesClip}
+        targetCount={selectedClipIds.length}
+        onClose={() => setShowPasteAttributesModal(false)}
+        onApply={(mask) => {
+          if (!copiedAttributesClip || selectedClipIds.length === 0) return;
+          commitSequence((prev) =>
+            opPasteClipAttributes(prev, selectedClipIds, copiedAttributesClip, mask)
+          );
+        }}
+      />
+
       {/* 3-Second Before/After Comparison Modal */}
       {sampleResult && (
         <CompareSlider sample={sampleResult} onClose={() => setSampleResult(null)} />
@@ -1679,6 +1848,7 @@ export function App() {
                 ['Ctrl + Shift + D', 'Apply Audio Constant Power Fade'],
                 ['Shift + E', 'Enable / Disable Selected Clip'],
                 ['Ctrl + C / X / V', 'Copy / Cut / Paste Clip'],
+                ['Ctrl + Alt + V', 'Paste Attributes (FX & Keyframes)'],
                 ['\\  /  +  /  -', 'Zoom to Fit / Zoom In / Zoom Out'],
                 ['Space / J K L', 'Play-Pause / Shuttle Reverse-Stop-Fast'],
                 ['← / → / Ctrl+Z', 'Step 1 Frame / Undo & Redo'],

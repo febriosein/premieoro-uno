@@ -354,18 +354,68 @@ export interface SamplePreviewResult {
   outputHeight: number;
 }
 
+export type KeyframeInterpolation =
+  | 'linear'
+  | 'ease_in'
+  | 'ease_out'
+  | 'ease_in_out'
+  | 'hold';
+
 export interface SequenceKeyframe {
+  id?: string;
   time: number;
   value: number;
+  interpolation?: KeyframeInterpolation;
+}
+
+export interface SequenceFixedVideoPayload {
+  motionEnabled: boolean;
+  uniformScale: boolean;
+  scaleWidth: number;
+  rotation: number;
+  anchorX: number;
+  anchorY: number;
+  opacityEnabled: boolean;
+  blendMode: string;
+  mask: {
+    shape: 'none' | 'ellipse' | 'rectangle';
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    feather: number;
+    expansion: number;
+    opacity: number;
+    inverted: boolean;
+  };
+  reverseSpeed: boolean;
+}
+
+export interface SequenceFixedAudioPayload {
+  volumeEnabled: boolean;
+  channelVolumeEnabled: boolean;
+  leftDb: number;
+  rightDb: number;
+  pannerEnabled: boolean;
+  balance: number;
+}
+
+export interface SequenceAppliedEffectPayload {
+  id: string;
+  type: string;
+  category: 'video' | 'audio';
+  name: string;
+  enabled: boolean;
+  params: Record<string, number | string | boolean>;
 }
 
 export interface SequenceClipPayload {
   id: string;
-  name: string;
+  name?: string;
   kind: 'video' | 'audio' | 'text';
   trackId: string;
   mediaJobId: string | null;
-  mediaDuration: number;
+  mediaDuration?: number;
   timelineStart: number;
   sourceIn: number;
   sourceOut: number;
@@ -393,6 +443,10 @@ export interface SequenceClipPayload {
     opacity: number;
     boxBg: boolean;
   };
+  fixedVideo?: SequenceFixedVideoPayload;
+  fixedAudio?: SequenceFixedAudioPayload;
+  animatedProps?: Record<string, SequenceKeyframe[]>;
+  appliedEffects?: SequenceAppliedEffectPayload[];
 }
 
 export interface SequenceTrackPayload {

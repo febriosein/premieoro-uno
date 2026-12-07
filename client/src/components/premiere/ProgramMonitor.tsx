@@ -12,21 +12,30 @@ import {
   Sparkles,
   UploadCloud,
 } from 'lucide-react';
-import { useState, type DragEvent, type RefObject } from 'react';
+import { useState, type CSSProperties, type DragEvent, type RefObject } from 'react';
 import type {
   ActiveTitleLayer,
   ActiveVideoLayer,
+  EvaluatedVisualFx,
 } from '../../hooks/useSequencePlayback';
 import { formatTimecode } from '../../lib/formatters';
-import type { PremiereToolId, SequenceState } from '../../types/sequence';
+import type {
+  BlendMode,
+  OpacityMaskConfig,
+  PremiereToolId,
+  SequenceState,
+  TimelineClip,
+} from '../../types/sequence';
 import type { CropConfig, SubtitleCue, VideoMetadata } from '../../types/video';
 import { CropOverlay } from '../CropOverlay';
+import { MotionTransformOverlay } from './MotionTransformOverlay';
 
 interface ProgramMonitorProps {
   v1VideoRef: RefObject<HTMLVideoElement | null>;
   v2VideoRef: RefObject<HTMLVideoElement | null>;
   primaryMeta: VideoMetadata | null;
   sequence: SequenceState;
+  selectedClip: TimelineClip | null;
   v1Layer: ActiveVideoLayer | null;
   v2Layer: ActiveVideoLayer | null;
   activeTitles: ActiveTitleLayer[];
@@ -36,6 +45,9 @@ interface ProgramMonitorProps {
   isPlaying: boolean;
   loopPlayback: boolean;
   activeTool: PremiereToolId;
+  globalFxMuted: boolean;
+  motionOverlayActive: boolean;
+  maskOverlayActive: boolean;
   isUploading: boolean;
   uploadPercent: number;
   isGeneratingSample: boolean;
@@ -47,10 +59,24 @@ interface ProgramMonitorProps {
   onTogglePlayPause: () => void;
   onPlayInToOut: () => void;
   onToggleLoop: () => void;
+  onToggleGlobalFxMute: () => void;
   onStepFrame: (dir: -1 | 1) => void;
   onMarkIn: () => void;
   onMarkOut: () => void;
   onChangeCrop: (patch: Partial<CropConfig>, commit?: boolean) => void;
+  onUpdateSelectedMotion: (
+    patch: {
+      posX?: number;
+      posY?: number;
+      scale?: number;
+      scaleWidth?: number;
+      rotation?: number;
+      anchorX?: number;
+      anchorY?: number;
+    },
+    commit: boolean
+  ) => void;
+  onUpdateSelectedMask: (patch: Partial<OpacityMaskConfig>, commit: boolean) => void;
   onAddTitleAtPlayhead: () => void;
   onSnapshot: (mode: 'frame' | 'best_thumbnail' | 'contact_sheet') => void;
   onGenerateSamplePreview: () => void;
@@ -75,18 +101,28 @@ function positionToClasses(pos: string): string {
   }
 }
 
-function buildLayerTransform(layer: ActiveVideoLayer): string {
-  const { scale, posX, posY, rotate, flipH, flipV } = layer.clip.transform;
+function blendModeToCss(mode: BlendMode): CSSProperties['mixBlendMode'] {
+  switch (mode) {
+    case 'hard_light':
+      return 'hard-light';
+    case 'soft_light':
+      return 'soft-light';
+    default:
+      return mode as CSSProperties['mixBlendMode'];
+  }
+}
+
+function buildFxTransform(fx: EvaluatedVisualFx): string {
   const parts: string[] = [];
-  if (posX !== 0 || posY !== 0) {
-    parts.push(`translate(${posX}%, ${posY}%)`);
+  if (fx.posX !== 0 || fx.posY !== 0) {
+    parts.push(`translate(${fx.posX}%, ${fx.posY}%)`);
   }
-  if (scale !== 100) {
-    parts.push(`scale(${(scale / 100).toFixed(3)})`);
+  if (fx.scale !== 100 || fx.scaleWidth !== 100) {
+    parts.push(`scale(${(fx.scaleWidth / 100).toFixed(3)}, ${(fx.scale / 100).toFixed(3)})`);
   }
-  if (flipH) parts.push('scaleX(-1)');
-  if (flipV) parts.push('scaleY(-1)');
-  if (rotate) parts.push(`rotate(${rotate}deg)`);
+  if (fx.flipH) parts.push('scaleX(-1)');
+  if (fx.flipV) parts.push('scaleY(-1)');
+  if (Math.abs(fx.rotation) > 0.01) parts.push(`rotate(${fx.rotation.toFixed(1)}deg)`);
   return parts.join(' ');
 }
 
@@ -95,6 +131,7 @@ export function ProgramMonitor({
   v2VideoRef,
   primaryMeta,
   sequence,
+  selectedClip,
   v1Layer,
   v2Layer,
   activeTitles,
@@ -104,6 +141,9 @@ export function ProgramMonitor({
   isPlaying,
   loopPlayback,
   activeTool,
+  globalFxMuted,
+  motionOverlayActive,
+  maskOverlayActive,
   isUploading,
   uploadPercent,
   isGeneratingSample,
@@ -115,10 +155,13 @@ export function ProgramMonitor({
   onTogglePlayPause,
   onPlayInToOut,
   onToggleLoop,
+  onToggleGlobalFxMute,
   onStepFrame,
   onMarkIn,
   onMarkOut,
   onChangeCrop,
+  onUpdateSelectedMotion,
+  onUpdateSelectedMask,
   onAddTitleAtPlayhead,
   onSnapshot,
   onGenerateSamplePreview,
@@ -138,8 +181,19 @@ export function ProgramMonitor({
   const useHours = sequenceDuration >= 3600;
   const crop = sequence.settings.crop;
 
+  const vignetteAmt = v1Layer?.fx.vignetteAmount || v2Layer?.fx.vignetteAmount || 0;
+  const grainAmt = Math.max(
+    v1Layer?.fx.filmGrainAmount ?? 0,
+    v2Layer?.fx.filmGrainAmount ?? 0
+  );
+
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    if (e.dataTransfer.types.includes('application/x-mp4studio-job')) return;
+    if (
+      e.dataTransfer.types.includes('application/x-mp4studio-job') ||
+      e.dataTransfer.types.includes('application/x-mp4studio-effect')
+    ) {
+      return;
+    }
     e.preventDefault();
     setIsDraggingFile(false);
     const files = Array.from(e.dataTransfer.files);
@@ -182,6 +236,24 @@ export function ProgramMonitor({
               {crop.targetAspect} ({crop.fill === 'blur' ? 'Blur' : crop.fill === 'solid' ? 'Solid' : 'Crop'})
             </span>
           )}
+          {/* Premiere Pro Global FX Mute (fx) A/B Bypass */}
+          <button
+            type="button"
+            disabled={!hasAnyMedia}
+            onClick={onToggleGlobalFxMute}
+            title={
+              globalFxMuted
+                ? 'Global FX Muted — Click to re-enable all effects'
+                : 'Global FX Mute — Bypass all effects for instant A/B comparison'
+            }
+            className={`rounded-[2px] border px-1.5 py-0.5 font-serif text-[10px] font-bold italic transition ${
+              globalFxMuted
+                ? 'border-amber-500/70 bg-amber-500/20 text-amber-300 line-through'
+                : 'border-transparent text-[#7ec2ff] hover:bg-[#333] hover:text-white'
+            } disabled:opacity-30`}
+          >
+            fx
+          </button>
           <button
             type="button"
             disabled={!hasAnyMedia}
@@ -208,7 +280,7 @@ export function ProgramMonitor({
         </div>
       </div>
 
-      {/* Black Video Stage (Multi-Layer Compositor: V1 + V2 PiP + V3 Titles + C1 Captions) */}
+      {/* Black Video Stage (Multi-Layer Compositor + Live Effects + On-Canvas Motion Box) */}
       <div
         onClick={() => {
           if (hasAnyMedia && activeTool === 'type' && !disabled) {
@@ -264,17 +336,23 @@ export function ProgramMonitor({
           </div>
         ) : (
           <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
-            {/* Layer 1: V1 Base Video (always mounted so src swaps stay snappy) */}
+            {/* Layer 1: V1 Base Video */}
             <video
               ref={v1VideoRef}
               muted
               crossOrigin="anonymous"
               playsInline
               preload="auto"
-              className="max-h-full max-w-full object-contain transition-opacity duration-75"
+              className="max-h-full max-w-full object-contain"
               style={{
                 opacity: v1Layer ? v1Layer.opacity : 0,
-                transform: v1Layer ? buildLayerTransform(v1Layer) : undefined,
+                transform: v1Layer ? buildFxTransform(v1Layer.fx) : undefined,
+                transformOrigin: v1Layer
+                  ? `${50 + v1Layer.fx.anchorX / 2}% ${50 + v1Layer.fx.anchorY / 2}%`
+                  : '50% 50%',
+                filter: v1Layer?.fx.cssFilter || undefined,
+                clipPath: v1Layer?.fx.clipPath,
+                mixBlendMode: v1Layer ? blendModeToCss(v1Layer.fx.blendMode) : 'normal',
                 pointerEvents: 'none',
               }}
             />
@@ -301,9 +379,48 @@ export function ProgramMonitor({
               style={{
                 opacity: v2Layer ? v2Layer.opacity : 0,
                 visibility: v2Layer ? 'visible' : 'hidden',
-                transform: v2Layer ? buildLayerTransform(v2Layer) : undefined,
+                transform: v2Layer ? buildFxTransform(v2Layer.fx) : undefined,
+                transformOrigin: v2Layer
+                  ? `${50 + v2Layer.fx.anchorX / 2}% ${50 + v2Layer.fx.anchorY / 2}%`
+                  : '50% 50%',
+                filter: v2Layer?.fx.cssFilter || undefined,
+                clipPath: v2Layer?.fx.clipPath,
+                mixBlendMode: v2Layer ? blendModeToCss(v2Layer.fx.blendMode) : 'normal',
               }}
             />
+
+            {/* Live Lumetri Vignette Overlay */}
+            {!globalFxMuted && Math.abs(vignetteAmt) > 1 && (
+              <div
+                className="pointer-events-none absolute inset-0 z-[9]"
+                style={{
+                  background:
+                    vignetteAmt < 0
+                      ? `radial-gradient(circle, transparent 42%, rgba(0,0,0,${Math.min(
+                          0.85,
+                          Math.abs(vignetteAmt) / 100
+                        ).toFixed(2)}) 100%)`
+                      : `radial-gradient(circle, transparent 45%, rgba(255,255,255,${Math.min(
+                          0.65,
+                          vignetteAmt / 120
+                        ).toFixed(2)}) 100%)`,
+                }}
+              />
+            )}
+
+            {/* Live Film Grain Overlay */}
+            {!globalFxMuted && grainAmt > 1 && (
+              <div
+                className="pointer-events-none absolute inset-0 z-[9] mix-blend-overlay"
+                style={{
+                  opacity: Math.min(0.45, grainAmt / 100),
+                  backgroundImage:
+                    'radial-gradient(rgba(255,255,255,0.6) 1px, transparent 0), radial-gradient(rgba(0,0,0,0.6) 1px, transparent 0)',
+                  backgroundSize: '3px 3px',
+                  backgroundPosition: '0 0, 1.5px 1.5px',
+                }}
+              />
+            )}
 
             {/* Safe Margins Guide */}
             {showSafeMargins && (
@@ -314,7 +431,7 @@ export function ProgramMonitor({
               </div>
             )}
 
-            {/* Interactive Crop Box */}
+            {/* Interactive Sequence Crop Box */}
             {primaryMeta && primaryMeta.displayWidth > 0 && (
               <CropOverlay
                 crop={crop}
@@ -325,26 +442,46 @@ export function ProgramMonitor({
               />
             )}
 
-            {/* Layer 3: V3 Movable Title Graphic Clips */}
-            {activeTitles.map(({ clip, opacity }) => {
+            {/* Layer 3: V3 Essential Graphics Title Clips (with Animated Motion + FX!) */}
+            {activeTitles.map(({ clip, opacity, fx }) => {
               const st = clip.titleStyle;
               if (!st) return null;
+              const boxHex = (st.boxColor ?? '#000000').replace(/^#/, '');
+              const br = parseInt(boxHex.slice(0, 2) || '00', 16);
+              const bg = parseInt(boxHex.slice(2, 4) || '00', 16);
+              const bb = parseInt(boxHex.slice(4, 6) || '00', 16);
+              const boxAlpha = st.boxOpacity ?? 0.55;
+
               return (
                 <div
                   key={clip.id}
-                  className={`pointer-events-none absolute z-20 max-w-[88%] whitespace-pre-line rounded px-2.5 py-1 font-semibold ${positionToClasses(
+                  className={`pointer-events-none absolute z-20 max-w-[88%] whitespace-pre-line rounded ${positionToClasses(
                     st.position
                   )}`}
                   style={{
                     color: st.color,
                     opacity: Math.max(0, Math.min(1, st.opacity * opacity)),
-                    backgroundColor: st.boxBg ? 'rgba(0,0,0,0.52)' : 'transparent',
-                    fontSize: `${Math.max(12, Math.min(30, Math.round(st.fontSize * 0.45)))}px`,
-                    transform: `${
-                      clip.transform.posX !== 0 || clip.transform.posY !== 0
-                        ? `translate(${clip.transform.posX}%, ${clip.transform.posY}%) `
-                        : ''
-                    }${clip.transform.scale !== 100 ? `scale(${clip.transform.scale / 100})` : ''}`,
+                    fontFamily: st.fontFamily ?? 'Segoe UI, sans-serif',
+                    fontWeight: st.fontWeight ?? 700,
+                    letterSpacing: st.letterSpacing ? `${st.letterSpacing}px` : undefined,
+                    lineHeight: st.lineHeight ?? 1.25,
+                    textAlign: st.align ?? 'center',
+                    WebkitTextStroke: st.strokeEnabled
+                      ? `${st.strokeWidth ?? 2}px ${st.strokeColor ?? '#000000'}`
+                      : undefined,
+                    textShadow: st.shadowEnabled
+                      ? `${st.shadowOffsetX ?? 2}px ${st.shadowOffsetY ?? 3}px ${st.shadowBlur ?? 8}px ${st.shadowColor ?? '#000000'}`
+                      : undefined,
+                    backgroundColor: st.boxBg
+                      ? `rgba(${br},${bg},${bb},${boxAlpha})`
+                      : 'transparent',
+                    padding: st.boxBg ? `${Math.max(4, Math.round((st.boxPadding ?? 10) * 0.5))}px ${Math.max(8, st.boxPadding ?? 10)}px` : '4px 8px',
+                    fontSize: `${Math.max(12, Math.min(44, Math.round(st.fontSize * 0.48)))}px`,
+                    transform: buildFxTransform(fx) || undefined,
+                    transformOrigin: `${50 + fx.anchorX / 2}% ${50 + fx.anchorY / 2}%`,
+                    filter: fx.cssFilter || undefined,
+                    clipPath: fx.clipPath,
+                    mixBlendMode: blendModeToCss(fx.blendMode),
                   }}
                 >
                   {st.text}
@@ -382,6 +519,19 @@ export function ProgramMonitor({
               </div>
             )}
 
+            {/* Direct On-Canvas Motion Transform Box & Opacity Mask Overlay */}
+            {selectedClip && (
+              <MotionTransformOverlay
+                clip={selectedClip}
+                currentTime={currentTime}
+                motionActive={motionOverlayActive}
+                maskActive={maskOverlayActive}
+                disabled={disabled}
+                onUpdateMotion={onUpdateSelectedMotion}
+                onUpdateMask={onUpdateSelectedMask}
+              />
+            )}
+
             {/* Type Tool Helper Hint */}
             {activeTool === 'type' && (
               <div className="pointer-events-none absolute top-2 left-2 z-20 rounded-[2px] bg-[#2680EB]/85 px-2 py-0.5 text-[10px] font-medium text-white">
@@ -394,12 +544,10 @@ export function ProgramMonitor({
 
       {/* Premiere Transport & Snapshot Bar */}
       <div className="flex h-[36px] shrink-0 select-none items-center justify-between gap-2 border-t border-[#2b2b2b] bg-[#202020] px-3">
-        {/* Left: Blue Timecode */}
         <div className="pr-timecode text-[12px] font-semibold">
           {formatTimecode(currentTime, useHours)}
         </div>
 
-        {/* Center: Premiere Transport Controls */}
         <div className="flex items-center gap-0.5">
           <button
             type="button"
@@ -483,7 +631,6 @@ export function ProgramMonitor({
           </button>
         </div>
 
-        {/* Right: Snapshots & Sequence Duration */}
         <div className="flex items-center gap-1">
           <button
             type="button"

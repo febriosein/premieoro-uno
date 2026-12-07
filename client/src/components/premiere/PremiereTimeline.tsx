@@ -27,6 +27,7 @@ import {
   getClipDuration,
   getClipEnd,
   getSequenceDuration,
+  opAddAppliedEffect,
   opAddTitleClip,
   opApplyTransition,
   opDeleteClips,
@@ -46,6 +47,7 @@ import {
 } from '../../state/sequenceStore';
 import {
   CLIP_LABEL_COLORS,
+  type AppliedEffectType,
   type ClipLabelColor,
   type PremiereToolId,
   type SequenceMarker,
@@ -86,6 +88,7 @@ interface PremiereTimelineProps {
   showSilenceDrawer: boolean;
   audioLevels: AudioMeterLevels;
   hasClipboard: boolean;
+  hasCopiedAttributes?: boolean;
   isFocused: boolean;
   disabled?: boolean;
   zoomFitSignal?: number;
@@ -98,6 +101,7 @@ interface PremiereTimelineProps {
   onReplaceSilent: (updater: (prev: SequenceState) => SequenceState) => void;
   onCopyClips: (ids: string[]) => void;
   onPasteAtPlayhead: () => void;
+  onOpenPasteAttributes?: () => void;
   onAddMarkerAtPlayhead: () => void;
   onDropBinMedia: (jobId: string, trackId: string, time: number) => void;
   onToggleSilenceDrawer: () => void;
@@ -251,6 +255,7 @@ export function PremiereTimeline({
   showSilenceDrawer,
   audioLevels,
   hasClipboard,
+  hasCopiedAttributes = false,
   isFocused,
   disabled = false,
   zoomFitSignal = 0,
@@ -263,6 +268,7 @@ export function PremiereTimeline({
   onReplaceSilent,
   onCopyClips,
   onPasteAtPlayhead,
+  onOpenPasteAttributes,
   onAddMarkerAtPlayhead,
   onDropBinMedia,
   onToggleSilenceDrawer,
@@ -2063,6 +2069,41 @@ export function PremiereTimeline({
                                 borderColor: isSelected ? pal.activeBorder : pal.border,
                               }}
                               onPointerDown={(e) => handleClipPointerDown(e, clip, track, top)}
+                              onDragOver={(e) => {
+                                if (
+                                  e.dataTransfer.types.includes('application/x-mp4studio-effect') ||
+                                  e.dataTransfer.types.includes('application/x-mp4studio-transition')
+                                ) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  e.dataTransfer.dropEffect = 'copy';
+                                }
+                              }}
+                              onDrop={(e) => {
+                                const fxType = e.dataTransfer.getData(
+                                  'application/x-mp4studio-effect'
+                                ) as AppliedEffectType;
+                                const trType = e.dataTransfer.getData(
+                                  'application/x-mp4studio-transition'
+                                ) as TransitionType;
+                                if (fxType) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  onCommitSequence((prev) =>
+                                    opAddAppliedEffect(prev, clip.id, fxType)
+                                  );
+                                  onSelectClips([clip.id]);
+                                  showToast(`Applied ${fxType.replace(/_/g, ' ')} to ${clip.name}`);
+                                } else if (trType) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  onCommitSequence((prev) =>
+                                    opApplyTransition(prev, [clip.id], 'both', trType, 0.5)
+                                  );
+                                  onSelectClips([clip.id]);
+                                  showToast(`Applied ${trType.replace(/_/g, ' ')} to ${clip.name}`);
+                                }
+                              }}
                               onContextMenu={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
@@ -2113,6 +2154,14 @@ export function PremiereTimeline({
                                     : clip.name}
                                 </span>
                                 <span className="flex shrink-0 items-center gap-1 font-mono text-[8px] text-white/75">
+                                  {(clip.appliedEffects?.length ?? 0) > 0 && (
+                                    <span
+                                      title={`${clip.appliedEffects!.length} Applied Effect(s)`}
+                                      className="rounded-[2px] bg-[#9b59b6]/80 px-1 font-serif text-[8px] font-bold italic text-white"
+                                    >
+                                      fx
+                                    </span>
+                                  )}
                                   {Math.abs(clip.speed - 1) > 0.01 && (
                                     <span className="rounded-[2px] bg-black/45 px-1 text-amber-300">
                                       {Math.round(clip.speed * 100)}%
@@ -2437,6 +2486,8 @@ export function PremiereTimeline({
         }}
         onCopy={() => onCopyClips(selectedClipIds)}
         onPaste={onPasteAtPlayhead}
+        onPasteAttributes={onOpenPasteAttributes}
+        hasCopiedAttributes={hasCopiedAttributes}
         onDuplicate={() => {
           onCopyClips(selectedClipIds);
           const maxEnd = Math.max(

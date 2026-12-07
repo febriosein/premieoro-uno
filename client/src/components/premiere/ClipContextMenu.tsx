@@ -32,6 +32,8 @@ interface ClipContextMenuProps {
   onCut: () => void;
   onCopy: () => void;
   onPaste: () => void;
+  onPasteAttributes?: () => void;
+  hasCopiedAttributes?: boolean;
   onDuplicate: () => void;
   onDelete: (ripple: boolean) => void;
   onToggleLink: () => void;
@@ -49,6 +51,8 @@ export function ClipContextMenu({
   onCut,
   onCopy,
   onPaste,
+  onPasteAttributes,
+  hasCopiedAttributes = false,
   onDuplicate,
   onDelete,
   onToggleLink,
@@ -131,6 +135,14 @@ export function ClipContextMenu({
             disabled={!target.hasClipboard}
             onClick={() => run(onPaste)}
           />
+          {onPasteAttributes && (
+            <MenuItem
+              label="Paste Attributes..."
+              shortcut="Ctrl+Alt+V"
+              disabled={!hasCopiedAttributes}
+              onClick={() => run(onPasteAttributes)}
+            />
+          )}
           <MenuItem label="Duplicate" onClick={() => run(onDuplicate)} />
           <div className="my-1 border-t border-[#363636]" />
           <MenuItem label="Clear (Lift)" shortcut="Del" onClick={() => run(() => onDelete(false))} />

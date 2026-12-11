@@ -1,5 +1,11 @@
 import { getSequenceDuration } from '../state/sequenceStore';
 import type { SequenceState } from '../types/sequence';
+import {
+  codecEfficiencyFor,
+  pcmBitrateKbps,
+  PRORES_MBPS_1080P30,
+  resolveAdvancedSettings,
+} from './exportSettings';
 import type {
   AspectPreset,
   AudioMode,
@@ -28,7 +34,7 @@ const ASPECT_RATIO_VALUES: Partial<Record<AspectPreset, number>> = {
   '4:5': 4 / 5,
 };
 
-const AUDIO_ONLY_FORMATS = new Set<ExportFormat>(['mp3', 'm4a', 'opus']);
+const AUDIO_ONLY_FORMATS = new Set<ExportFormat>(['mp3', 'm4a', 'opus', 'wav', 'flac']);
 const ANIMATED_IMAGE_FORMATS = new Set<ExportFormat>(['gif', 'webp']);
 
 export function isAudioOnlyFormat(format: ExportFormat): boolean {
@@ -140,6 +146,10 @@ export function resolveOutputDimensions(
 
 function parseExplicitAudioKbps(audioMode: AudioMode): number {
   switch (audioMode) {
+    case '320k':
+      return 320;
+    case '256k':
+      return 256;
     case '192k':
       return 192;
     case '128k':
@@ -223,6 +233,7 @@ export function computeBitratePreview(
   }
 
   const format = edl.output.format;
+  const adv = resolveAdvancedSettings(edl.output.advanced);
 
   if (isAudioOnlyFormat(format)) {
     if (!metadata.hasAudio) {
@@ -245,25 +256,35 @@ export function computeBitratePreview(
         errorReason: 'Video sumber tidak memiliki track audio untuk diekstrak.',
       };
     }
-    const audioBitrateKbps =
-      edl.audio.mode === 'mute' ? 128 : parseExplicitAudioKbps(edl.audio.mode);
-    const estBytes = Math.round((audioBitrateKbps * 1000 * outputDuration) / 8 + 8192);
+    const lossless = format === 'wav' || format === 'flac';
+    const pcmKbps = pcmBitrateKbps(adv.audioSampleRate, adv.audioChannels);
+    let audioBitrateKbps = lossless
+      ? pcmKbps
+      : edl.audio.mode === 'mute' || edl.audio.mode === 'auto'
+      ? 128
+      : parseExplicitAudioKbps(edl.audio.mode);
+    if (format === 'mp3') audioBitrateKbps = Math.min(320, audioBitrateKbps);
+    // FLAC typically lands around 55-65% of raw PCM
+    const effectiveKbps = format === 'flac' ? Math.round(pcmKbps * 0.6) : audioBitrateKbps;
+    const estBytes = Math.round((effectiveKbps * 1000 * outputDuration) / 8 + 8192);
     return {
       trimmedDuration,
       outputDuration,
       outputWidth: 0,
       outputHeight: 0,
-      totalBitrateKbps: audioBitrateKbps,
+      totalBitrateKbps: effectiveKbps,
       videoBitrateKbps: null,
       audioBitrateKbps,
       includeAudio: true,
       twoPass: false,
       crf: null,
       estimatedOutputBytes: estBytes,
-      qualityTier: audioBitrateKbps >= 128 ? 'high' : 'balanced',
+      qualityTier: lossless || audioBitrateKbps >= 128 ? 'high' : 'balanced',
       recommendation: null,
       warnings,
       feasible: true,
+      rateControl: lossless ? 'lossless' : 'none',
+      maxBitrateKbps: null,
     };
   }
 
@@ -294,6 +315,42 @@ export function computeBitratePreview(
       recommendation: null,
       warnings,
       feasible: true,
+      rateControl: 'none',
+      maxBitrateKbps: null,
+    };
+  }
+
+  const fpsForRate = Math.max(1, Math.min(120, edl.effects.fps ?? metadata.fps ?? 30));
+
+  // Apple ProRes (intra-frame, fixed data rate per profile + PCM audio)
+  if (format === 'prores') {
+    const includeAudio = metadata.hasAudio && edl.audio.mode !== 'mute';
+    const audioBitrateKbps = includeAudio ? pcmBitrateKbps(adv.audioSampleRate, adv.audioChannels) : 0;
+    const pixelFactor = (dim.width * dim.height * fpsForRate) / (1920 * 1080 * 29.97);
+    const videoKbps = Math.round(
+      (PRORES_MBPS_1080P30[adv.proresProfile] ?? 220) * 1000 * Math.max(0.05, pixelFactor)
+    );
+    if (edl.output.split.enabled && edl.output.split.mode === 'size') {
+      warnings.push('ProRes memakai data rate tetap; pecah berdasarkan ukuran hanya perkiraan.');
+    }
+    return {
+      trimmedDuration,
+      outputDuration,
+      outputWidth: dim.width,
+      outputHeight: dim.height,
+      totalBitrateKbps: videoKbps + audioBitrateKbps,
+      videoBitrateKbps: null,
+      audioBitrateKbps,
+      includeAudio,
+      twoPass: false,
+      crf: null,
+      estimatedOutputBytes: Math.round(((videoKbps + audioBitrateKbps) * 1000 * outputDuration) / 8),
+      qualityTier: 'high',
+      recommendation: null,
+      warnings,
+      feasible: true,
+      rateControl: 'intra',
+      maxBitrateKbps: null,
     };
   }
 
@@ -317,6 +374,56 @@ export function computeBitratePreview(
       recommendation: null,
       warnings,
       feasible: true,
+      rateControl: 'crf',
+      maxBitrateKbps: null,
+    };
+  }
+
+  // Explicit bitrate (CBR / VBR 1-pass / VBR 2-pass)
+  if (edl.output.sizeMode === 'bitrate') {
+    const includeAudio = metadata.hasAudio && edl.audio.mode !== 'mute';
+    const audioBitrateKbps = includeAudio ? parseExplicitAudioKbps(edl.audio.mode) : 0;
+    const videoBitrateKbps = adv.targetBitrateKbps;
+    const rate = adv.bitrateEncoding;
+    const maxBitrateKbps =
+      rate === 'cbr'
+        ? videoBitrateKbps
+        : adv.maxBitrateKbps && adv.maxBitrateKbps >= videoBitrateKbps
+        ? adv.maxBitrateKbps
+        : null;
+    if (adv.maxBitrateKbps && adv.maxBitrateKbps < videoBitrateKbps && rate !== 'cbr') {
+      warnings.push('Bitrate maksimum lebih kecil dari target; batas puncak diabaikan.');
+    }
+    const efficiency = codecEfficiencyFor(format);
+    const pixelRatio = (dim.width * dim.height) / (1280 * 720);
+    const normalized = (videoBitrateKbps * efficiency) / Math.max(pixelRatio, 0.15);
+    const qualityTier: BitratePlan['qualityTier'] =
+      normalized >= 1800 ? 'high' : normalized >= 700 ? 'balanced' : normalized >= 250 ? 'compressed' : 'critical';
+    if (qualityTier === 'critical') {
+      warnings.push(
+        `Bitrate ${videoBitrateKbps} kbps sangat rendah untuk ${dim.width}×${dim.height}; naikkan bitrate atau turunkan resolusi.`
+      );
+    }
+    return {
+      trimmedDuration,
+      outputDuration,
+      outputWidth: dim.width,
+      outputHeight: dim.height,
+      totalBitrateKbps: videoBitrateKbps + audioBitrateKbps,
+      videoBitrateKbps,
+      audioBitrateKbps,
+      includeAudio,
+      twoPass: rate === 'vbr2',
+      crf: null,
+      estimatedOutputBytes: Math.round(
+        ((videoBitrateKbps + audioBitrateKbps) * 1000 * outputDuration) / 8 + 24 * 1024
+      ),
+      qualityTier,
+      recommendation: null,
+      warnings,
+      feasible: true,
+      rateControl: rate,
+      maxBitrateKbps,
     };
   }
 
@@ -392,7 +499,7 @@ export function computeBitratePreview(
     };
   }
 
-  const codecEfficiency = format === 'hevc' || format === 'webm' ? 1.3 : 1.0;
+  const codecEfficiency = codecEfficiencyFor(format);
   const pixelRatio720p = (dim.width * dim.height) / (1280 * 720);
   const normalizedKbps = (videoBitrateKbps * codecEfficiency) / Math.max(pixelRatio720p, 0.15);
 
@@ -463,6 +570,8 @@ export function computeBitratePreview(
     recommendation,
     warnings,
     feasible: true,
+    rateControl: 'target_size',
+    maxBitrateKbps: null,
   };
 }
 
@@ -517,6 +626,7 @@ export function sequenceToCompatEdl(
       crf: sequence.settings.output.crf,
       useGpu: sequence.settings.output.useGpu,
       split: sequence.settings.output.split,
+      advanced: sequence.settings.output.advanced,
     },
     platformPresetId: sequence.settings.platformPresetId,
   };

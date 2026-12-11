@@ -4,6 +4,7 @@ import type {
   SegmentRange,
   VideoMetadata,
 } from '../types.js';
+import { resolveAdvancedSettings } from './exportEncoder.js';
 
 /**
  * Type guard checking if an incoming request uses the v2 EDL format.
@@ -187,13 +188,14 @@ export function normalizeToEdl(
       fadeOut: Math.max(0, Math.min(10, Number(input.effects?.fadeOut) || 0)),
       fps:
         input.effects?.fps && Number(input.effects.fps) > 0
-          ? Math.min(60, Math.max(5, Math.round(Number(input.effects.fps))))
+          ? Number(Math.min(120, Math.max(5, Number(input.effects.fps))).toFixed(3))
           : null,
     },
     audio: {
       mode: input.audio?.mode ?? (metadata.hasAudio ? 'auto' : 'mute'),
       normalize: Boolean(input.audio?.normalize),
       denoise: Boolean(input.audio?.denoise),
+      loudnessTarget: clampLoudnessTarget(input.audio?.loudnessTarget),
     },
     overlay: {
       enabled: Boolean(input.overlay?.enabled),
@@ -238,7 +240,15 @@ export function normalizeToEdl(
         maxDurationSec: input.output?.split?.maxDurationSec,
         snapToMarkers: input.output?.split?.snapToMarkers !== false,
       },
+      advanced: resolveAdvancedSettings(input.output?.advanced),
     },
     platformPresetId: input.platformPresetId ?? null,
   };
+}
+
+/** Integrated loudness target (LUFS) clamped to a sane broadcast/streaming range. */
+export function clampLoudnessTarget(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return -16;
+  return Math.min(-5, Math.max(-31, Math.round(n)));
 }

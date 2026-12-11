@@ -4,10 +4,14 @@ import type {
   FixedAudioEffects,
   FixedVideoEffects,
   SequenceState,
+  ShapeStyle,
 } from '../types/sequence';
+import { resolveAdvancedSettings } from './exportSettings';
 import type {
   BitratePlan,
   EditDecisionList,
+  ExportJobInfo,
+  ExportStreamMessage,
   HardwareEncoderInfo,
   JobProgressEvent,
   PlatformPreset,
@@ -34,6 +38,7 @@ export interface SequenceExportPayloadDto {
   }>;
   clips: Array<{
     id: string;
+    name?: string;
     trackId: string;
     kind: 'video' | 'audio' | 'text';
     mediaJobId: string | null;
@@ -64,6 +69,7 @@ export interface SequenceExportPayloadDto {
       opacity: number;
       boxBg: boolean;
     };
+    shapeStyle?: ShapeStyle;
     fixedVideo?: FixedVideoEffects;
     fixedAudio?: FixedAudioEffects;
     animatedProps?: AnimatedTrackMap;
@@ -73,6 +79,8 @@ export interface SequenceExportPayloadDto {
   workAreaOut: number | null;
   settings: SequenceState['settings'];
   subtitleCues?: SubtitleCue[];
+  /** Sequence markers, written as chapters when advanced.chapters is on. */
+  markers?: Array<{ time: number; name: string }>;
 }
 
 export function buildSequenceExportPayload(
@@ -91,6 +99,7 @@ export function buildSequenceExportPayload(
     })),
     clips: sequence.clips.map((c) => ({
       id: c.id,
+      name: c.name,
       trackId: c.trackId,
       kind: c.kind,
       mediaJobId: c.mediaJobId,
@@ -124,6 +133,7 @@ export function buildSequenceExportPayload(
             boxBg: c.titleStyle.boxBg,
           }
         : undefined,
+      shapeStyle: c.shapeStyle,
       fixedVideo: c.fixedVideo,
       fixedAudio: c.fixedAudio,
       animatedProps: c.animatedProps,
@@ -131,22 +141,92 @@ export function buildSequenceExportPayload(
     })),
     workAreaIn: sequence.workAreaIn,
     workAreaOut: sequence.workAreaOut,
-    settings: sequence.settings,
+    settings: {
+      ...sequence.settings,
+      output: {
+        ...sequence.settings.output,
+        advanced: resolveAdvancedSettings(sequence.settings.output.advanced),
+      },
+    },
     subtitleCues,
+    markers: sequence.markers.map((m) => ({ time: m.time, name: m.name })),
   };
 }
 
-export async function startSequenceConversion(
-  payload: SequenceExportPayloadDto
-): Promise<{ jobId: string; plan: BitratePlan; queuePosition?: number }> {
-  const res = await fetch('/api/sequence/convert', {
+// ---------------------------------------------------------------------------
+// Export queue (Media Encoder style): every render is its own record
+// ---------------------------------------------------------------------------
+
+async function readJson(res: Response): Promise<Record<string, unknown>> {
+  return (await res.json().catch(() => ({}))) as Record<string, unknown>;
+}
+
+/** Adds a snapshot of the sequence + settings to the server export queue. */
+export async function createExport(payload: SequenceExportPayloadDto): Promise<ExportJobInfo> {
+  const res = await fetch('/api/exports', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error ?? 'Gagal memulai render sequence.');
-  return data;
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(String(data.error ?? 'Gagal menambahkan ekspor ke antrean.'));
+  return data.export as ExportJobInfo;
+}
+
+export async function fetchExports(): Promise<ExportJobInfo[]> {
+  const res = await fetch('/api/exports');
+  if (!res.ok) return [];
+  const data = await readJson(res);
+  return (data.exports ?? []) as ExportJobInfo[];
+}
+
+export async function cancelExport(exportId: string): Promise<void> {
+  await fetch(`/api/exports/${encodeURIComponent(exportId)}/cancel`, { method: 'POST' });
+}
+
+/** Re-queues an export with exactly the same sequence snapshot and settings. */
+export async function retryExport(exportId: string): Promise<ExportJobInfo> {
+  const res = await fetch(`/api/exports/${encodeURIComponent(exportId)}/retry`, { method: 'POST' });
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(String(data.error ?? 'Gagal mengulang ekspor.'));
+  return data.export as ExportJobInfo;
+}
+
+export async function deleteExport(exportId: string): Promise<void> {
+  await fetch(`/api/exports/${encodeURIComponent(exportId)}`, { method: 'DELETE' });
+}
+
+export async function clearFinishedExports(): Promise<number> {
+  const res = await fetch('/api/exports/clear', { method: 'POST' });
+  const data = await readJson(res);
+  return Number(data.removed ?? 0);
+}
+
+/** Download URL of one export file; `inline` streams it for <video>/<audio> preview. */
+export function exportFileUrl(exportId: string, fileId: string, inline = false): string {
+  const base = `/api/exports/${encodeURIComponent(exportId)}/files/${encodeURIComponent(fileId)}`;
+  return inline ? `${base}?inline=1` : base;
+}
+
+/**
+ * Live export queue over SSE. EventSource reconnects by itself and the server answers every
+ * (re)connection with a full snapshot, so state self-heals after a dropped connection.
+ */
+export function subscribeToExports(
+  onMessage: (msg: ExportStreamMessage) => void,
+  onConnectionChange?: (connected: boolean) => void
+): () => void {
+  const source = new EventSource('/api/exports/stream');
+  source.onopen = () => onConnectionChange?.(true);
+  source.onmessage = (msg) => {
+    try {
+      onMessage(JSON.parse(msg.data) as ExportStreamMessage);
+    } catch {
+      // Ignore malformed chunk
+    }
+  };
+  source.onerror = () => onConnectionChange?.(false);
+  return () => source.close();
 }
 
 export async function requestSequenceComparisonSample(

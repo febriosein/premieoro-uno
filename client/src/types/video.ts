@@ -9,21 +9,74 @@ export type ResolutionPreset =
   | '240p'
   | 'custom';
 
-export type AudioMode = 'auto' | '192k' | '128k' | '96k' | '64k' | 'mute';
+export type AudioMode = 'auto' | '320k' | '256k' | '192k' | '128k' | '96k' | '64k' | 'mute';
 
-export type SizeMode = 'target_size' | 'crf';
+/**
+ * Video rate control:
+ * - target_size: 2-pass VBR sized to a file budget
+ * - crf: constant quality
+ * - bitrate: explicit bitrate (CBR / VBR 1-pass / VBR 2-pass)
+ */
+export type SizeMode = 'target_size' | 'crf' | 'bitrate';
 
 export type SizeUnit = 'MB' | 'KB';
 
 export type ExportFormat =
   | 'mp4'
   | 'hevc'
+  | 'av1'
   | 'webm'
+  | 'prores'
   | 'gif'
   | 'webp'
   | 'mp3'
   | 'm4a'
-  | 'opus';
+  | 'opus'
+  | 'wav'
+  | 'flac';
+
+export type EncodingSpeed = 'fastest' | 'fast' | 'balanced' | 'quality' | 'best';
+
+export type BitrateEncoding = 'cbr' | 'vbr1' | 'vbr2';
+
+export type ContentTune = 'auto' | 'film' | 'animation' | 'grain' | 'screen';
+
+export type H264Profile = 'auto' | 'baseline' | 'main' | 'high';
+
+export type H264Level = 'auto' | '3.1' | '4.0' | '4.1' | '4.2' | '5.1' | '5.2';
+
+export type ProResProfile = 'proxy' | 'lt' | 'standard' | 'hq' | '4444';
+
+export type CaptionExportMode = 'burn_in' | 'embedded' | 'sidecar';
+
+export interface ExportMetadataTags {
+  title: string;
+  artist: string;
+  comment: string;
+  copyright: string;
+}
+
+/** Media Encoder style advanced settings (mirrors server AdvancedExportSettings). */
+export interface AdvancedExportSettings {
+  encodingSpeed: EncodingSpeed;
+  bitrateEncoding: BitrateEncoding;
+  targetBitrateKbps: number;
+  maxBitrateKbps: number | null;
+  h264Profile: H264Profile;
+  h264Level: H264Level;
+  tune: ContentTune;
+  bitDepth: 8 | 10;
+  proresProfile: ProResProfile;
+  keyframeIntervalSec: number | null;
+  audioSampleRate: 44100 | 48000;
+  audioChannels: 1 | 2;
+  captionsMode: CaptionExportMode;
+  chapters: boolean;
+  stripSourceMetadata: boolean;
+  metadata: ExportMetadataTags;
+  fileName: string;
+  thumbnail: boolean;
+}
 
 export type AspectPreset = 'original' | '16:9' | '9:16' | '1:1' | '4:5' | 'free';
 
@@ -93,6 +146,8 @@ export interface AudioConfig {
   mode: AudioMode;
   normalize: boolean;
   denoise: boolean;
+  /** Integrated loudness target (LUFS) used when `normalize` is on. Default -16. */
+  loudnessTarget?: number;
 }
 
 export interface TextOverlayConfig {
@@ -183,6 +238,7 @@ export interface EditDecisionList {
     crf: number;
     useGpu: boolean;
     split: SplitConfig;
+    advanced?: Partial<AdvancedExportSettings>;
   };
   platformPresetId?: string | null;
 }
@@ -213,6 +269,9 @@ export interface BitratePlan {
   warnings: string[];
   feasible: boolean;
   errorReason?: string;
+  rateControl?: 'target_size' | 'crf' | 'cbr' | 'vbr1' | 'vbr2' | 'intra' | 'lossless' | 'none';
+  /** Peak bitrate for VBR/CBR (kbps). */
+  maxBitrateKbps?: number | null;
 }
 
 export interface TimeInterval {
@@ -323,9 +382,76 @@ export interface HardwareEncoderInfo {
   available: boolean;
   h264Encoder: string;
   hevcEncoder: string | null;
+  av1Encoder?: string | null;
   label: string;
   detectedEncoders: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Export queue (Media Encoder style), mirrors server ExportJobInfo
+// ---------------------------------------------------------------------------
+
+export type ExportStatus = 'queued' | 'rendering' | 'completed' | 'failed' | 'cancelled';
+
+export type ExportFileKind = 'main' | 'part' | 'zip' | 'captions' | 'thumbnail';
+
+export interface ExportFileInfo {
+  id: string;
+  name: string;
+  kind: ExportFileKind;
+  sizeBytes: number;
+  duration?: number;
+  partIndex?: number;
+  startTime?: number;
+  endTime?: number;
+}
+
+export interface ExportProgressInfo {
+  pass: number;
+  totalPasses: number;
+  percent: number;
+  speed: string | null;
+  etaSeconds: number | null;
+  message: string;
+  encoderUsed?: string;
+}
+
+export interface ExportJobInfo {
+  exportId: string;
+  primaryJobId: string;
+  sourceName: string;
+  label: string;
+  format: ExportFormat;
+  status: ExportStatus;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  queuePosition: number | null;
+  progress: ExportProgressInfo;
+  spec: {
+    width: number;
+    height: number;
+    duration: number;
+    fps: number | null;
+    rateControl: string;
+    audio: string;
+    estimatedBytes: number | null;
+  };
+  settingsSummary: string[];
+  files: ExportFileInfo[];
+  primaryFileId: string | null;
+  totalBytes: number;
+  /** File-size budget for strict target-size exports (single file), else null. */
+  targetBytes: number | null;
+  encoderUsed: string | null;
+  adjustedRetry: boolean;
+  error?: string;
+}
+
+export type ExportStreamMessage =
+  | { type: 'snapshot'; exports: ExportJobInfo[] }
+  | { type: 'update'; export: ExportJobInfo }
+  | { type: 'removed'; exportId: string };
 
 export interface SamplePreviewResult {
   sampleUrl: string;

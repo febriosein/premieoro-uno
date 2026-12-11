@@ -4,10 +4,13 @@ import { CompareSlider } from './components/CompareSlider';
 import { DestinationWizard } from './components/DestinationWizard';
 import { DropZone } from './components/DropZone';
 import { ExportPanel } from './components/ExportPanel';
+import { ExportQueuePanel } from './components/ExportQueuePanel';
+import { ExportResultModal } from './components/ExportResultModal';
 import { JobProgressAndResult } from './components/JobProgressAndResult';
 import { SubtitleAiPanel } from './components/SubtitleAiPanel';
 import { EffectControlsPanel } from './components/premiere/EffectControlsPanel';
 import { EffectsBrowserPanel } from './components/premiere/EffectsBrowserPanel';
+import { KeyboardShortcutsModal } from './components/premiere/KeyboardShortcutsModal';
 import { PasteAttributesModal } from './components/premiere/PasteAttributesModal';
 import { PremiereStatusBar } from './components/premiere/PremiereStatusBar';
 import { PremiereTimeline } from './components/premiere/PremiereTimeline';
@@ -17,13 +20,18 @@ import {
 } from './components/premiere/PremiereTopBar';
 import { ProgramMonitor } from './components/premiere/ProgramMonitor';
 import { ProjectBinPanel } from './components/premiere/ProjectBinPanel';
+import { useExportQueue } from './hooks/useExportQueue';
 import { usePanelLayout } from './hooks/usePanelLayout';
 import { useSequencePlayback } from './hooks/useSequencePlayback';
 import {
   analyzeVideoJob,
   buildSequenceExportPayload,
   cancelConversionJob,
+  cancelExport,
   cancelWhisperTranscription,
+  clearFinishedExports,
+  createExport,
+  deleteExport,
   deleteSubtitleFile,
   deleteVideoJob,
   downloadWhisperModelApi,
@@ -31,9 +39,9 @@ import {
   fetchSessionJobs,
   redetectJobSilences,
   requestSequenceComparisonSample,
+  retryExport,
   saveSubtitleCuesApi,
   startBatchConversion,
-  startSequenceConversion,
   startWhisperTranscription,
   subscribeToJobEvents,
   subscribeToTranscribeEvents,
@@ -57,6 +65,17 @@ import {
   saveEffectPreset,
 } from './lib/effectPresets';
 import {
+  loadDefaultTransitions,
+  saveDefaultTransitions,
+  transitionDefaultDuration,
+  transitionName,
+  type DefaultTransitions,
+} from './lib/effectsBrowser';
+import { getEffectCatalogEntry } from './lib/effectsCatalog';
+import { getFormatInfo, resolveAdvancedSettings } from './lib/exportSettings';
+import { formatBytes } from './lib/formatters';
+import type { EditCommandId } from './lib/premiereShortcuts';
+import {
   notifyConversionDone,
   requestDesktopNotificationPermission,
   updateTabProgressTitle,
@@ -66,26 +85,42 @@ import {
   buildClipsForMedia,
   createEmptySequenceState,
   createSequenceForFirstMedia,
+  findAdjacentEditPoint,
   getClipDuration,
   getClipEnd,
   getClipFixedVideo,
+  getClipsAtTime,
+  getMarkClipRange,
+  getTargetTrackIds,
   opAddAppliedEffect,
+  opAddShapeClip,
   opAddTitleClip,
   opApplyTransition,
   opDeleteClips,
+  opInsertClips,
+  opLiftExtractRange,
+  opNudgeClips,
+  opOverwriteClips,
   opPasteClipAttributes,
   opRazorSplit,
+  opRippleTrimToPlayhead,
+  opSetAllTrackHeights,
   opSetClipParamSmart,
+  opToggleLinkClips,
   opUpdateFixedVideo,
   useSequenceStore,
 } from './state/sequenceStore';
 import type {
+  AppliedEffectInstance,
+  AppliedEffectType,
   PremiereToolId,
   SavedEffectPreset,
   TimelineClip,
+  TransitionType,
 } from './types/sequence';
 import type {
   BatchItem,
+  ExportJobInfo,
   HardwareEncoderInfo,
   PlatformPreset,
   SamplePreviewResult,
@@ -100,7 +135,7 @@ import type {
 } from './types/video';
 
 type LeftDockTab = 'project' | 'effects' | 'fx_browser';
-type RightDockTab = 'presets' | 'captions' | 'export';
+type RightDockTab = 'presets' | 'captions' | 'export' | 'queue';
 type FocusedPanel = 'left' | 'monitor' | 'right' | 'timeline';
 
 function bytesToInputState(bytes: number | undefined): { value: string; unit: SizeUnit } {
@@ -123,6 +158,9 @@ export function App() {
   const [showSilenceDrawer, setShowSilenceDrawer] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showResultModal, setShowResultModal] = useState(false);
+  // Export queue result modal + "added to queue" confirmation
+  const [resultExportId, setResultExportId] = useState<string | null>(null);
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [motionOverlayActive, setMotionOverlayActive] = useState(false);
   const [maskOverlayActive, setMaskOverlayActive] = useState(false);
   const [globalFxMuted, setGlobalFxMuted] = useState(false);
@@ -131,8 +169,16 @@ export function App() {
   const [savedEffectPresets, setSavedEffectPresets] = useState<SavedEffectPreset[]>(() =>
     loadEffectPresets()
   );
+  // Effects panel "Set as Default" — what Ctrl+D / Ctrl+Shift+D apply
+  const [defaultTransitions, setDefaultTransitions] = useState<DefaultTransitions>(loadDefaultTransitions);
   const [zoomFitSignal, setZoomFitSignal] = useState(0);
   const [zoomDeltaSignal, setZoomDeltaSignal] = useState({ seq: 0, factor: 1 });
+  // One-shot requests to the timeline: open Speed/Duration for a clip (Ctrl+R) and show a hint toast
+  const [speedDurationSignal, setSpeedDurationSignal] = useState<{ seq: number; clipId: string } | null>(null);
+  const [timelineNotice, setTimelineNotice] = useState<{ seq: number; text: string } | null>(null);
+  const notifyTimeline = useCallback((text: string) => {
+    setTimelineNotice((prev) => ({ seq: (prev?.seq ?? 0) + 1, text }));
+  }, []);
 
   const { layout, activeDivider, beginResize, resetLayout } = usePanelLayout();
 
@@ -211,6 +257,26 @@ export function App() {
   const transcribeUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const saveCuesTimerRef = useRef<number | null>(null);
 
+  // Media Encoder style export queue: renders run server-side, editing stays unlocked
+  const handleExportFinished = useCallback((info: ExportJobInfo, queueIdle: boolean) => {
+    if (info.status === 'completed') {
+      const primary = info.files.find((f) => f.id === info.primaryFileId);
+      notifyConversionDone(
+        'MP4 Studio Pro — Export Complete',
+        `${primary?.name ?? info.label} (${formatBytes(info.totalBytes)}) is ready to download.`
+      );
+      // Pop the result only when the whole queue is done, so batch queues don't spam modals
+      if (queueIdle) setResultExportId(info.exportId);
+    } else if (info.status === 'failed') {
+      setGlobalError(`Export failed (${info.label}): ${info.error ?? info.progress.message}`);
+    }
+  }, []);
+  const exportQueue = useExportQueue(handleExportFinished);
+  const activeExport = exportQueue.rendering[0] ?? null;
+  const resultExport = resultExportId
+    ? exportQueue.exports.find((e) => e.exportId === resultExportId && e.status === 'completed') ?? null
+    : null;
+
   const mediaMap = useMemo(() => {
     const map: Record<string, VideoMetadata> = {};
     for (const item of batchItems) {
@@ -245,6 +311,47 @@ export function App() {
     return sequence.clips.find((c) => c.id === firstId) ?? null;
   }, [selectedClipIds, sequence.clips]);
 
+  // Selected clips split by what they accept: video/title clips take video effects, audio clips audio ones
+  const { selectedVisualIds, selectedAudioIds } = useMemo(() => {
+    const sel = new Set(selectedClipIds);
+    const visual: string[] = [];
+    const audio: string[] = [];
+    for (const c of sequence.clips) {
+      if (!sel.has(c.id)) continue;
+      if (c.kind === 'audio') audio.push(c.id);
+      else visual.push(c.id);
+    }
+    return { selectedVisualIds: visual, selectedAudioIds: audio };
+  }, [selectedClipIds, sequence.clips]);
+
+  const applyEffectToSelection = useCallback(
+    (effect: AppliedEffectType | AppliedEffectInstance) => {
+      const category = typeof effect === 'string' ? getEffectCatalogEntry(effect).category : effect.category;
+      const ids = category === 'audio' ? selectedAudioIds : selectedVisualIds;
+      if (ids.length === 0) return;
+      commitSequence((prev) => ids.reduce((acc, id) => opAddAppliedEffect(acc, id, effect), prev));
+      const name = typeof effect === 'string' ? getEffectCatalogEntry(effect).name : effect.name;
+      notifyTimeline(`Applied ${name} to ${ids.length} clip${ids.length === 1 ? '' : 's'}`);
+      setLeftTab('effects');
+    },
+    [commitSequence, notifyTimeline, selectedAudioIds, selectedVisualIds]
+  );
+
+  const applyTransitionToSelection = useCallback(
+    (type: TransitionType, edge: 'in' | 'out' | 'both', duration: number) => {
+      const audioType = type === 'constant_power' || type === 'constant_gain' || type === 'exponential_fade';
+      const ids = audioType ? selectedAudioIds : selectedVisualIds;
+      if (ids.length === 0) return;
+      commitSequence((prev) => opApplyTransition(prev, ids, edge, type, duration));
+      const where = edge === 'both' ? 'both ends of' : edge === 'in' ? 'the start of' : 'the end of';
+      notifyTimeline(`${transitionName(type)} added to ${where} ${ids.length} clip${ids.length === 1 ? '' : 's'}`);
+    },
+    [commitSequence, notifyTimeline, selectedAudioIds, selectedVisualIds]
+  );
+
+  const defaultTransitionsRef = useRef(defaultTransitions);
+  defaultTransitionsRef.current = defaultTransitions;
+
   // Initial load of capabilities & session history
   useEffect(() => {
     void fetchCapabilities()
@@ -267,15 +374,28 @@ export function App() {
     };
   }, []);
 
-  // Tab title live progress
+  // Tab title live progress (export queue first, then legacy batch conversions)
+  const activeExportPercent = activeExport?.progress.percent ?? null;
+  const activeExportFormat = activeExport?.format ?? null;
   useEffect(() => {
+    if (activeExportPercent !== null && activeExportFormat) {
+      updateTabProgressTitle(activeExportPercent, `Export ${getFormatInfo(activeExportFormat).label}`);
+      return;
+    }
     const running = batchItems.find((b) => b.event?.status === 'converting');
     if (running?.event) {
       updateTabProgressTitle(running.event.percent, running.metadata.originalName.slice(0, 18));
     } else {
       updateTabProgressTitle(null);
     }
-  }, [batchItems]);
+  }, [activeExportFormat, activeExportPercent, batchItems]);
+
+  // Auto-hide the "added to queue" confirmation
+  useEffect(() => {
+    if (!queueNotice) return;
+    const t = window.setTimeout(() => setQueueNotice(null), 6000);
+    return () => window.clearTimeout(t);
+  }, [queueNotice]);
 
   const triggerAnalysisForJob = useCallback(async (meta: VideoMetadata) => {
     setAnalyzingJobIds((prev) => ({ ...prev, [meta.jobId]: true }));
@@ -291,7 +411,12 @@ export function App() {
 
   // Drop or insert media from Project Bin onto Timeline
   const handleDropBinMedia = useCallback(
-    (jobId: string, requestedTrackId: string, dropTime: number) => {
+    (
+      jobId: string,
+      requestedTrackId: string,
+      dropTime: number,
+      mode: 'overwrite' | 'insert' = 'overwrite'
+    ) => {
       const meta = mediaMap[jobId];
       if (!meta) return;
       const requestedTrack = sequence.tracks.find((t) => t.id === requestedTrackId);
@@ -306,7 +431,12 @@ export function App() {
       }
 
       const newClips = buildClipsForMedia(meta, dropTime, targetV, targetA);
-      commitSequence((prev) => ({ ...prev, clips: [...prev.clips, ...newClips] }));
+      const newIds = newClips.map((c) => c.id);
+      // Premiere: a drop from the bin is an overwrite edit; Ctrl+drop inserts and pushes clips right
+      commitSequence((prev) => {
+        const placed = { ...prev, clips: [...prev.clips, ...newClips] };
+        return mode === 'insert' ? opInsertClips(placed, newIds) : opOverwriteClips(placed, newIds);
+      });
       if (newClips[0]) setSelectedClipIds([newClips[0].id]);
     },
     [commitSequence, mediaMap, sequence.tracks]
@@ -425,45 +555,31 @@ export function App() {
   }, [primaryMeta, sequence]);
 
   const handleStartConvertSequence = useCallback(async () => {
-    if (!primaryMeta || !plan || !plan.feasible || isConvertingActive) return;
+    if (!primaryMeta || !plan || !plan.feasible) return;
     requestDesktopNotificationPermission();
     setGlobalError(null);
-    setShowResultModal(false);
 
     try {
-      setBatchItems((prev) =>
-        prev.map((item) =>
-          item.metadata.jobId === primaryMeta.jobId
-            ? {
-                ...item,
-                event: {
-                  jobId: primaryMeta.jobId,
-                  status: 'converting',
-                  pass: 1,
-                  totalPasses: plan.twoPass ? 2 : 1,
-                  percent: 0,
-                  speed: null,
-                  etaSeconds: null,
-                  message: 'Initializing multi-track sequence render...',
-                  format: sequence.settings.output.format,
-                },
-              }
-            : item
-        )
-      );
-
       const payload = buildSequenceExportPayload(primaryMeta.jobId, sequence, activeCues);
-      await startSequenceConversion(payload);
-      attachJobSse(primaryMeta.jobId, primaryMeta.originalName);
+      const info = await createExport(payload);
+      setQueueNotice(
+        info.status === 'queued'
+          ? `Added to the export queue${info.queuePosition ? ` (#${info.queuePosition})` : ''}`
+          : 'Export started — keep editing while it renders'
+      );
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Failed to start sequence export.');
-      setBatchItems((prev) =>
-        prev.map((item) =>
-          item.metadata.jobId === primaryMeta.jobId ? { ...item, event: null } : item
-        )
-      );
     }
-  }, [activeCues, attachJobSse, isConvertingActive, plan, primaryMeta, sequence]);
+  }, [activeCues, plan, primaryMeta, sequence]);
+
+  const handleRetryExport = useCallback(async (exportId: string) => {
+    try {
+      await retryExport(exportId);
+      setQueueNotice('Re-export added to the queue');
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Failed to re-export.');
+    }
+  }, []);
 
   const markWorkAreaIn = useCallback(() => {
     commitSequence((prev) => ({
@@ -489,10 +605,198 @@ export function App() {
     commitSequence((prev) => ({ ...prev, workAreaIn: null, workAreaOut: null }));
   }, [commitSequence]);
 
-  const addEditAtPlayhead = useCallback(() => {
-    if (isConvertingActive) return;
-    commitSequence((prev) => opRazorSplit(prev, currentTime, { allTracks: true }));
-  }, [commitSequence, currentTime, isConvertingActive]);
+  /** Ctrl+K: cut the selected clips under the playhead, else the targeted tracks. Ctrl+Shift+K: every track. */
+  const addEditAtPlayhead = useCallback(
+    (allTracks = false) => {
+      if (isConvertingActive) return;
+      commitSequence((prev) => {
+        if (allTracks) return opRazorSplit(prev, currentTime, { allTracks: true });
+        const selectedHere = getClipsAtTime(prev, currentTime)
+          .filter((c) => selectedClipIds.includes(c.id))
+          .map((c) => c.id);
+        return selectedHere.length > 0
+          ? opRazorSplit(prev, currentTime, { clipIds: selectedHere })
+          : opRazorSplit(prev, currentTime, { trackIds: getTargetTrackIds(prev) });
+      });
+    },
+    [commitSequence, currentTime, isConvertingActive, selectedClipIds]
+  );
+
+  const frameDuration =
+    1 / Math.max(10, sequence.settings.effects.fps ?? primaryMeta?.fps ?? 30);
+
+  /** Premiere Sequence / Edit menu commands, shared by the keyboard map and the top menus. */
+  const runEditCommand = useCallback(
+    (cmd: EditCommandId) => {
+      const seqNow = sequence;
+      const targets = getTargetTrackIds(seqNow);
+      const lockedTracks = new Set(seqNow.tracks.filter((t) => t.locked).map((t) => t.id));
+
+      switch (cmd) {
+        case 'shortcuts':
+          setShowShortcutsModal((v) => !v);
+          return;
+        case 'go_start':
+          seek(0);
+          return;
+        case 'go_end':
+          seek(sequenceDuration);
+          return;
+        case 'go_in':
+        case 'go_out': {
+          const t = cmd === 'go_in' ? seqNow.workAreaIn : seqNow.workAreaOut;
+          if (t === null) notifyTimeline(`No ${cmd === 'go_in' ? 'In' : 'Out'} point yet — press ${cmd === 'go_in' ? 'I' : 'O'} to mark one.`);
+          else seek(t);
+          return;
+        }
+        case 'go_prev_edit':
+        case 'go_next_edit':
+        case 'go_prev_edit_any':
+        case 'go_next_edit_any': {
+          const point = findAdjacentEditPoint(
+            seqNow,
+            currentTime,
+            cmd.startsWith('go_prev') ? 'previous' : 'next',
+            cmd.endsWith('_any') ? null : targets
+          );
+          if (point !== null) seek(point);
+          return;
+        }
+        case 'next_marker':
+        case 'prev_marker': {
+          const sorted = [...seqNow.markers].sort((a, b) => a.time - b.time);
+          const marker =
+            cmd === 'next_marker'
+              ? sorted.find((m) => m.time > currentTime + 0.01)
+              : [...sorted].reverse().find((m) => m.time < currentTime - 0.01);
+          if (marker) seek(marker.time);
+          else notifyTimeline(cmd === 'next_marker' ? 'No marker after the playhead.' : 'No marker before the playhead.');
+          return;
+        }
+        case 'select_at_playhead': {
+          const ids = getClipsAtTime(seqNow, currentTime, targets).map((c) => c.id);
+          setSelectedClipIds(ids);
+          if (ids.length === 0) notifyTimeline('No clip under the playhead on the targeted tracks.');
+          return;
+        }
+        case 'select_all':
+          setSelectedClipIds(seqNow.clips.filter((c) => !lockedTracks.has(c.trackId)).map((c) => c.id));
+          return;
+        case 'deselect_all':
+          setSelectedClipIds([]);
+          return;
+        case 'mark_clip': {
+          const range = getMarkClipRange(seqNow, currentTime, targets);
+          if (!range) {
+            notifyTimeline('No clip under the playhead to mark.');
+            return;
+          }
+          commitSequence((prev) => ({ ...prev, workAreaIn: range.in, workAreaOut: range.out }));
+          return;
+        }
+        case 'expand_tracks':
+          commitSequence((prev) => opSetAllTrackHeights(prev, 'expand'));
+          return;
+        case 'minimize_tracks':
+          commitSequence((prev) => opSetAllTrackHeights(prev, 'minimize'));
+          return;
+        default:
+          break;
+      }
+
+      if (isConvertingActive) return;
+
+      switch (cmd) {
+        case 'add_edit':
+          addEditAtPlayhead(false);
+          return;
+        case 'add_edit_all':
+          addEditAtPlayhead(true);
+          return;
+        case 'lift':
+        case 'extract': {
+          const a = seqNow.workAreaIn;
+          const b = seqNow.workAreaOut;
+          if (a === null || b === null || b - a < 0.05) {
+            notifyTimeline(
+              `Mark In (I) and Out (O) first — ${cmd === 'lift' ? 'Lift' : 'Extract'} removes the range between them.`
+            );
+            return;
+          }
+          commitSequence((prev) => ({
+            ...opLiftExtractRange(prev, a, b, {
+              ripple: cmd === 'extract',
+              trackIds: getTargetTrackIds(prev),
+            }),
+            workAreaIn: null,
+            workAreaOut: null,
+          }));
+          setSelectedClipIds([]);
+          seek(a);
+          return;
+        }
+        case 'ripple_trim_prev':
+        case 'ripple_trim_next': {
+          const which = cmd === 'ripple_trim_prev' ? 'previous' : 'next';
+          const res = opRippleTrimToPlayhead(seqNow, currentTime, which, targets);
+          if (res.state === seqNow) {
+            notifyTimeline('Nothing to trim — park the playhead inside a clip on a targeted track.');
+            return;
+          }
+          commitSequence((prev) => opRippleTrimToPlayhead(prev, currentTime, which, getTargetTrackIds(prev)).state);
+          if (Math.abs(res.playhead - currentTime) > 0.0005) seek(res.playhead);
+          return;
+        }
+        case 'nudge_left':
+        case 'nudge_right':
+        case 'nudge_left_5':
+        case 'nudge_right_5': {
+          if (selectedClipIds.length === 0) {
+            notifyTimeline('Select a clip to nudge it.');
+            return;
+          }
+          const frames = cmd.endsWith('_5') ? 5 : 1;
+          const dir = cmd.startsWith('nudge_left') ? -1 : 1;
+          commitSequence((prev) => opNudgeClips(prev, selectedClipIds, dir * frames * frameDuration));
+          return;
+        }
+        case 'speed_duration': {
+          const clipId = selectedClipIds.find((id) => seqNow.clips.some((c) => c.id === id && c.kind !== 'text'));
+          if (!clipId) {
+            notifyTimeline('Select a video or audio clip to change its speed.');
+            return;
+          }
+          setSpeedDurationSignal((prev) => ({ seq: (prev?.seq ?? 0) + 1, clipId }));
+          return;
+        }
+        case 'toggle_link':
+          if (selectedClipIds.length > 0) commitSequence((prev) => opToggleLinkClips(prev, selectedClipIds));
+          return;
+        case 'paste_insert': {
+          if (!hasClipboard) return;
+          const ids = pasteClipsAt(currentTime, 'insert');
+          if (ids.length > 0) setSelectedClipIds(ids);
+          return;
+        }
+        default:
+          return;
+      }
+    },
+    [
+      addEditAtPlayhead,
+      commitSequence,
+      currentTime,
+      frameDuration,
+      hasClipboard,
+      isConvertingActive,
+      notifyTimeline,
+      pasteClipsAt,
+      seek,
+      selectedClipIds,
+      sequence,
+      sequenceDuration,
+    ]
+  );
 
   const handleAddTitleAtPlayhead = useCallback(() => {
     const createdId = `title-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
@@ -503,6 +807,18 @@ export function App() {
     setLeftTab('effects');
     seek(Number((currentTime + 0.3).toFixed(2)));
   }, [commitSequence, currentTime, seek]);
+
+  const handleDrawShape = useCallback(
+    (shape: 'rectangle' | 'ellipse', rect: { x: number; y: number; w: number; h: number }) => {
+      const createdId = `shape-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+      commitSequence((prev) => opAddShapeClip(prev, currentTime, shape, { rect, id: createdId }).state);
+      setSelectedClipIds([createdId]);
+      setLeftTab('effects');
+      // Back to the Selection tool so the new shape can be moved / trimmed straight away
+      setActiveTool('select');
+    },
+    [commitSequence, currentTime]
+  );
 
   // Complete Adobe Premiere Pro Keyboard Shortcuts
   useEffect(() => {
@@ -547,6 +863,12 @@ export function App() {
         mediaInputRef.current?.click();
         return;
       }
+      if (mod && e.shiftKey && key === 'm') {
+        if (inInput) return;
+        e.preventDefault();
+        runEditCommand('prev_marker');
+        return;
+      }
       if (mod && key === 'm') {
         e.preventDefault();
         setRightTab('export');
@@ -556,9 +878,30 @@ export function App() {
 
       if (inInput) return;
 
+      // ? (or Ctrl+Alt+K, Premiere's own) — Keyboard Shortcuts panel
+      if (e.key === '?' || (mod && e.altKey && key === 'k')) {
+        e.preventDefault();
+        runEditCommand('shortcuts');
+        return;
+      }
       if (mod && key === 'k' && !isConvertingActive) {
         e.preventDefault();
-        addEditAtPlayhead();
+        runEditCommand(e.shiftKey ? 'add_edit_all' : 'add_edit');
+        return;
+      }
+      if (mod && key === 'a') {
+        e.preventDefault();
+        runEditCommand(e.shiftKey ? 'deselect_all' : 'select_all');
+        return;
+      }
+      if (mod && key === 'r') {
+        e.preventDefault();
+        runEditCommand('speed_duration');
+        return;
+      }
+      if (mod && key === 'l') {
+        e.preventDefault();
+        runEditCommand('toggle_link');
         return;
       }
       if (mod && key === 'c' && selectedClipIds.length > 0) {
@@ -580,6 +923,11 @@ export function App() {
         setSelectedClipIds([]);
         return;
       }
+      if (mod && e.shiftKey && key === 'v' && hasClipboard && !isConvertingActive) {
+        e.preventDefault();
+        runEditCommand('paste_insert');
+        return;
+      }
       if (mod && key === 'v' && hasClipboard && !isConvertingActive) {
         e.preventDefault();
         const pastedIds = pasteClipsAt(currentTime);
@@ -587,10 +935,28 @@ export function App() {
         return;
       }
       if (mod && key === 'd' && selectedClipIds.length > 0 && !isConvertingActive) {
+        // Ctrl+D: default video transition on video/title clips + default audio transition on audio clips.
+        // Ctrl+Shift+D: default audio transition only.
         e.preventDefault();
-        const transType = e.shiftKey ? 'constant_power' : 'cross_dissolve';
-        commitSequence((prev) =>
-          opApplyTransition(prev, selectedClipIds, 'both', transType, 0.5)
+        const defaults = defaultTransitionsRef.current;
+        const audioOnly = e.shiftKey;
+        commitSequence((prev) => {
+          const sel = new Set(selectedClipIds);
+          const visual = prev.clips.filter((c) => sel.has(c.id) && c.kind !== 'audio').map((c) => c.id);
+          const audio = prev.clips.filter((c) => sel.has(c.id) && c.kind === 'audio').map((c) => c.id);
+          let next = prev;
+          if (!audioOnly && visual.length > 0) {
+            next = opApplyTransition(next, visual, 'both', defaults.video, transitionDefaultDuration(defaults.video));
+          }
+          if (audio.length > 0) {
+            next = opApplyTransition(next, audio, 'both', defaults.audio, transitionDefaultDuration(defaults.audio));
+          }
+          return next;
+        });
+        notifyTimeline(
+          audioOnly
+            ? `Applied ${transitionName(defaults.audio)} to the selected audio`
+            : `Applied ${transitionName(defaults.video)} (video) + ${transitionName(defaults.audio)} (audio)`
         );
         return;
       }
@@ -637,7 +1003,12 @@ export function App() {
           return;
         }
         if (key === 'p') {
-          setActiveTool('pen');
+          // Shift+P cycles the Pen group: Pen → Rectangle → Ellipse
+          if (e.shiftKey) {
+            setActiveTool((prev) => (prev === 'pen' ? 'rectangle' : prev === 'rectangle' ? 'ellipse' : 'pen'));
+          } else {
+            setActiveTool('pen');
+          }
           return;
         }
         if (key === 'h') {
@@ -657,7 +1028,39 @@ export function App() {
           return;
         }
         if (key === 'm') {
-          addMarker(currentTime);
+          if (e.shiftKey) runEditCommand('next_marker');
+          else addMarker(currentTime);
+          return;
+        }
+        if (key === 'q' || key === 'w') {
+          e.preventDefault();
+          runEditCommand(key === 'q' ? 'ripple_trim_prev' : 'ripple_trim_next');
+          return;
+        }
+        if (key === 'd') {
+          e.preventDefault();
+          runEditCommand('select_at_playhead');
+          return;
+        }
+        if (key === 'x') {
+          e.preventDefault();
+          runEditCommand('mark_clip');
+          return;
+        }
+        if (e.key === ';' || e.code === 'Semicolon') {
+          e.preventDefault();
+          runEditCommand('lift');
+          return;
+        }
+        if (e.key === "'" || e.code === 'Quote') {
+          e.preventDefault();
+          runEditCommand('extract');
+          return;
+        }
+        // Shift+= / Shift+- resize every track; plain = / - zoom the timeline
+        if (e.shiftKey && (e.code === 'Equal' || e.code === 'Minus')) {
+          e.preventDefault();
+          runEditCommand(e.code === 'Equal' ? 'expand_tracks' : 'minimize_tracks');
           return;
         }
         if (key === 'e' && e.shiftKey && selectedClipIds.length > 0 && !isConvertingActive) {
@@ -693,12 +1096,39 @@ export function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlayPause();
-      } else if (key === 'i') {
+      } else if (key === 'i' && !mod && !e.altKey) {
         e.preventDefault();
-        markWorkAreaIn();
-      } else if (key === 'o') {
+        if (e.shiftKey) runEditCommand('go_in');
+        else markWorkAreaIn();
+      } else if (key === 'o' && !mod && !e.altKey) {
         e.preventDefault();
-        markWorkAreaOut();
+        if (e.shiftKey) runEditCommand('go_out');
+        else markWorkAreaOut();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const prev = e.key === 'ArrowUp';
+        runEditCommand(
+          e.shiftKey
+            ? prev
+              ? 'go_prev_edit_any'
+              : 'go_next_edit_any'
+            : prev
+            ? 'go_prev_edit'
+            : 'go_next_edit'
+        );
+      } else if (e.key === 'PageUp' || e.key === 'PageDown') {
+        e.preventDefault();
+        runEditCommand(e.key === 'PageUp' ? 'go_prev_edit_any' : 'go_next_edit_any');
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        runEditCommand(e.key === 'Home' ? 'go_start' : 'go_end');
+      } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.altKey) {
+        // Alt+←/→ nudges the selected clips one frame (Alt+Shift = five), like Premiere
+        e.preventDefault();
+        const left = e.key === 'ArrowLeft';
+        runEditCommand(
+          e.shiftKey ? (left ? 'nudge_left_5' : 'nudge_right_5') : left ? 'nudge_left' : 'nudge_right'
+        );
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedClipIds.length > 0 && !isConvertingActive) {
           e.preventDefault();
@@ -707,12 +1137,10 @@ export function App() {
         }
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        const step = e.shiftKey ? 1 : 1 / Math.max(10, primaryMeta?.fps || 30);
-        seek(currentTime - step);
+        seek(currentTime - (e.shiftKey ? 1 : frameDuration));
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        const step = e.shiftKey ? 1 : 1 / Math.max(10, primaryMeta?.fps || 30);
-        seek(currentTime + step);
+        seek(currentTime + (e.shiftKey ? 1 : frameDuration));
       } else if (key === 'k') {
         e.preventDefault();
         pause();
@@ -732,13 +1160,13 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [
-    addEditAtPlayhead,
     addMarker,
     clearWorkArea,
     commitSequence,
     copiedAttributesClip,
     copyClips,
     currentTime,
+    frameDuration,
     handleFilesSelected,
     handleStartConvertSequence,
     hasClipboard,
@@ -746,10 +1174,11 @@ export function App() {
     isUploading,
     markWorkAreaIn,
     markWorkAreaOut,
+    notifyTimeline,
     pasteClipsAt,
     pause,
-    primaryMeta?.fps,
     redo,
+    runEditCommand,
     seek,
     selectedClipIds,
     sequence.clips,
@@ -995,6 +1424,19 @@ export function App() {
     }
   };
 
+  const exportMarkerCount = useMemo(() => {
+    const useInOut =
+      sequence.settings.output.exportRange === 'in_out' &&
+      sequence.workAreaIn !== null &&
+      sequence.workAreaOut !== null &&
+      sequence.workAreaOut > sequence.workAreaIn + 0.1;
+    const start = useInOut ? sequence.workAreaIn! : 0;
+    const end = useInOut ? sequence.workAreaOut! : Number.POSITIVE_INFINITY;
+    return sequence.markers.filter((m) => m.time > start + 0.25 && m.time < end - 0.25).length;
+  }, [sequence.markers, sequence.settings.output.exportRange, sequence.workAreaIn, sequence.workAreaOut]);
+  const outputFps =
+    sequence.settings.effects.fps ?? (primaryMeta ? Math.round(primaryMeta.fps * 1000) / 1000 : null);
+
   const hasWorkArea =
     sequence.workAreaIn !== null &&
     sequence.workAreaOut !== null &&
@@ -1051,7 +1493,9 @@ export function App() {
           if (ids.length > 0) setSelectedClipIds(ids);
         }}
         onAddMarker={() => addMarker(currentTime)}
-        onSplitAtPlayhead={addEditAtPlayhead}
+        onSplitAtPlayhead={() => addEditAtPlayhead(false)}
+        hasInOut={sequence.workAreaIn !== null && sequence.workAreaOut !== null}
+        onRunEditCommand={runEditCommand}
         onOpenSilenceRemover={() => setShowSilenceDrawer(true)}
         onAutoCropBlackBars={() => {
           if (activeAnalysis?.detectedCrop) {
@@ -1170,36 +1614,39 @@ export function App() {
                   />
                 ) : leftTab === 'fx_browser' ? (
                   <EffectsBrowserPanel
-                    hasSelectedClip={Boolean(selectedClip)}
-                    selectedClipKind={selectedClip?.kind ?? null}
+                    selectedVisualCount={selectedVisualIds.length}
+                    selectedAudioCount={selectedAudioIds.length}
                     savedPresets={savedEffectPresets}
+                    defaultTransitions={defaultTransitions}
                     disabled={isConvertingActive}
-                    onApplyEffect={(fxType) => {
-                      if (!selectedClip) return;
-                      commitSequence((prev) => opAddAppliedEffect(prev, selectedClip.id, fxType));
-                      setLeftTab('effects');
-                    }}
-                    onApplyTransition={(trType) => {
-                      if (!selectedClip) return;
-                      commitSequence((prev) =>
-                        opApplyTransition(prev, selectedClipIds, 'both', trType, 0.5)
-                      );
-                    }}
+                    onApplyEffect={applyEffectToSelection}
+                    onApplyTransition={applyTransitionToSelection}
                     onApplyPreset={(preset) => {
-                      if (!selectedClip) return;
+                      const ids = [...selectedVisualIds, ...selectedAudioIds];
+                      if (ids.length === 0) return;
                       commitSequence((prev) => {
                         let next = prev;
-                        for (const fx of preset.appliedEffects) {
-                          next = opAddAppliedEffect(next, selectedClip.id, fx);
+                        for (const id of ids) {
+                          // opAddAppliedEffect skips effects that don't fit the clip (video FX on audio, …)
+                          for (const fx of preset.appliedEffects) next = opAddAppliedEffect(next, id, fx);
                         }
-                        if (preset.fixedVideo && selectedClip.kind !== 'audio') {
-                          next = opUpdateFixedVideo(next, selectedClip.id, preset.fixedVideo);
+                        if (preset.fixedVideo) {
+                          for (const id of selectedVisualIds) next = opUpdateFixedVideo(next, id, preset.fixedVideo);
                         }
                         return next;
                       });
+                      notifyTimeline(`Applied preset “${preset.name}” to ${ids.length} clip${ids.length === 1 ? '' : 's'}`);
                       setLeftTab('effects');
                     }}
                     onDeletePreset={(id) => setSavedEffectPresets(deleteEffectPreset(id))}
+                    onSetDefaultTransition={(category, type) => {
+                      setDefaultTransitions((prev) => {
+                        const next = { ...prev, [category]: type };
+                        saveDefaultTransitions(next);
+                        return next;
+                      });
+                      notifyTimeline(`${transitionName(type)} is now the default ${category} transition (${category === 'video' ? 'Ctrl+D' : 'Ctrl+Shift+D'})`);
+                    }}
                   />
                 ) : (
                   <EffectControlsPanel
@@ -1413,6 +1860,7 @@ export function App() {
                 });
               }}
               onAddTitleAtPlayhead={handleAddTitleAtPlayhead}
+              onDrawShape={handleDrawShape}
               onSnapshot={(mode) => void handleSnapshot(mode)}
               onGenerateSamplePreview={() => void handleGenerateSamplePreview()}
             />
@@ -1454,10 +1902,28 @@ export function App() {
                     label="Export"
                     onClick={() => setRightTab('export')}
                   />
+                  <DockTab
+                    active={rightTab === 'queue'}
+                    focused={focusedPanel === 'right'}
+                    label={`Queue${exportQueue.activeCount > 0 ? ` (${exportQueue.activeCount})` : ''}`}
+                    onClick={() => setRightTab('queue')}
+                  />
                 </div>
 
                 <div className="flex-1 overflow-y-auto">
-                  {!primaryMeta || !compatEdl || !plan ? (
+                  {rightTab === 'queue' ? (
+                    <ExportQueuePanel
+                      queue={exportQueue}
+                      onCancel={(id) => void cancelExport(id)}
+                      onRetry={(id) => void handleRetryExport(id)}
+                      onRemove={(id) => {
+                        if (resultExportId === id) setResultExportId(null);
+                        void deleteExport(id);
+                      }}
+                      onClearFinished={() => void clearFinishedExports()}
+                      onOpenResult={(id) => setResultExportId(id)}
+                    />
+                  ) : !primaryMeta || !compatEdl || !plan ? (
                     <div className="flex h-full items-center justify-center p-5 text-center text-[11px] text-[#787878]">
                       Import video or audio media to configure Delivery Presets, AI Captions, and Export settings.
                     </div>
@@ -1539,6 +2005,14 @@ export function App() {
                             output: {
                               ...prev.settings.output,
                               ...cp.edlTemplate.output,
+                              // Presets carry encoder settings, never the output name / tags
+                              advanced: {
+                                ...resolveAdvancedSettings(
+                                  cp.edlTemplate.output.advanced ?? prev.settings.output.advanced
+                                ),
+                                fileName: resolveAdvancedSettings(prev.settings.output.advanced).fileName,
+                                metadata: resolveAdvancedSettings(prev.settings.output.advanced).metadata,
+                              },
                             },
                           },
                         }));
@@ -1616,65 +2090,26 @@ export function App() {
                     />
                   ) : (
                     <ExportPanel
-                      edl={compatEdl}
+                      settings={sequence.settings}
                       plan={plan}
+                      sourceMeta={primaryMeta}
                       targetSizeInput={targetSizeInput}
                       sizeUnit={sizeUnit}
                       hasAudio={sequence.clips.some((c) => c.kind === 'audio' && !c.disabled)}
+                      captionCount={activeCues.length}
+                      markerCount={exportMarkerCount}
                       hardware={hardwareInfo}
-                      isConverting={isConvertingActive}
                       isGeneratingSample={isGeneratingSample}
-                      disabled={isConvertingActive}
-                      exportRange={sequence.settings.output.exportRange}
                       hasWorkArea={hasWorkArea}
-                      onChangeExportRange={(range) =>
-                        commitSequence((prev) => ({
-                          ...prev,
-                          settings: {
-                            ...prev.settings,
-                            output: { ...prev.settings.output, exportRange: range },
-                          },
-                        }))
+                      queueActiveCount={exportQueue.activeCount}
+                      queueNotice={queueNotice}
+                      onUpdateSettings={(updater) =>
+                        commitSequence((prev) => ({ ...prev, settings: updater(prev.settings) }))
                       }
                       onChangeTargetSizeInput={handleTargetSizeInputChange}
-                      onChangeOutput={(patch) =>
-                        commitSequence((prev) => ({
-                          ...prev,
-                          settings: {
-                            ...prev.settings,
-                            output: { ...prev.settings.output, ...patch },
-                          },
-                        }))
-                      }
-                      onChangeSplit={(patch) =>
-                        commitSequence((prev) => ({
-                          ...prev,
-                          settings: {
-                            ...prev.settings,
-                            output: {
-                              ...prev.settings.output,
-                              split: { ...prev.settings.output.split, ...patch },
-                            },
-                          },
-                        }))
-                      }
-                      onChangeAudioMode={(mode) =>
-                        commitSequence((prev) => ({
-                          ...prev,
-                          settings: {
-                            ...prev.settings,
-                            audio: { ...prev.settings.audio, mode },
-                          },
-                        }))
-                      }
-                      onApplyRecommendation={(recommendedPreset) =>
-                        commitSequence((prev) => ({
-                          ...prev,
-                          settings: { ...prev.settings, resolutionPreset: recommendedPreset },
-                        }))
-                      }
                       onGenerateSamplePreview={() => void handleGenerateSamplePreview()}
-                      onStartConvert={() => void handleStartConvertSequence()}
+                      onStartExport={() => void handleStartConvertSequence()}
+                      onOpenQueue={() => setRightTab('queue')}
                     />
                   )}
                 </div>
@@ -1712,6 +2147,8 @@ export function App() {
               disabled={isConvertingActive}
               zoomFitSignal={zoomFitSignal}
               zoomDeltaSignal={zoomDeltaSignal}
+              speedDurationSignal={speedDurationSignal}
+              noticeSignal={timelineNotice}
               onFocus={() => setFocusedPanel('timeline')}
               onSeek={seek}
               onSelectClips={(ids) => {
@@ -1767,11 +2204,35 @@ export function App() {
         plan={plan}
         jobEvent={activeJobEvent}
         transcribeEvent={activeTranscribeEvent}
+        activeExport={activeExport}
+        queuedExportCount={exportQueue.queued.length}
+        latestExport={exportQueue.latestFinished}
+        outputFps={outputFps}
         onCancelRender={() => {
           if (primaryMeta) void cancelConversionJob(primaryMeta.jobId);
         }}
         onOpenResultModal={() => setShowResultModal(true)}
+        onCancelExport={(id) => void cancelExport(id)}
+        onOpenExportQueue={() => {
+          setRightTab('queue');
+          setFocusedPanel('right');
+        }}
+        onOpenExportResult={(id) => setResultExportId(id)}
       />
+
+      {/* Export Queue Result / Preview Modal */}
+      {resultExport && (
+        <ExportResultModal
+          key={resultExport.exportId}
+          info={resultExport}
+          sourceSizeBytes={mediaMap[resultExport.primaryJobId]?.fileSizeBytes ?? null}
+          onClose={() => setResultExportId(null)}
+          onRetry={() => {
+            void handleRetryExport(resultExport.exportId);
+            setResultExportId(null);
+          }}
+        />
+      )}
 
       {/* Export Result / Preview Modal */}
       {showResultModal && primaryMeta && activeJobEvent && (
@@ -1809,64 +2270,11 @@ export function App() {
         <CompareSlider sample={sampleResult} onClose={() => setSampleResult(null)} />
       )}
 
-      {/* Complete Adobe Premiere Pro Keyboard Shortcuts Reference Modal */}
-      {showShortcutsModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-2xl overflow-hidden rounded-[4px] border border-[#3d3d3d] bg-[#1e1e1e] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#2f2f2f] bg-[#252525] px-3.5 py-2.5">
-              <h3 className="text-xs font-semibold text-white">
-                Adobe Premiere Pro Keyboard Shortcuts
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowShortcutsModal(false)}
-                className="rounded p-1 text-[#9e9e9e] hover:bg-[#333] hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="grid max-h-[75vh] grid-cols-1 gap-x-6 gap-y-1.5 overflow-y-auto p-4 text-[11px] sm:grid-cols-2">
-              {[
-                ['V', 'Selection Tool'],
-                ['A / Shift+A', 'Track Select Forward / Backward'],
-                ['B', 'Ripple Edit Tool'],
-                ['N', 'Rolling Edit Tool'],
-                ['R', 'Rate Stretch Tool'],
-                ['C (Shift+C)', 'Razor Tool (All Tracks)'],
-                ['Y', 'Slip Tool'],
-                ['U', 'Slide Tool'],
-                ['P', 'Pen Tool (Volume/Opacity Keyframes)'],
-                ['H', 'Hand Tool (Pan Timeline)'],
-                ['Z (Alt+Click)', 'Zoom Tool (Zoom Out)'],
-                ['T', 'Type Tool (Title on V3)'],
-                ['S', 'Toggle Magnetic Snap'],
-                ['M', 'Add Sequence Marker'],
-                ['I / O / Alt+X', 'Mark In / Out / Clear Work Area'],
-                ['Del / Shift+Del', 'Lift Delete / Ripple Delete'],
-                ['Ctrl + K', 'Add Edit (Cut at Playhead)'],
-                ['Ctrl + D', 'Apply Cross Dissolve'],
-                ['Ctrl + Shift + D', 'Apply Audio Constant Power Fade'],
-                ['Shift + E', 'Enable / Disable Selected Clip'],
-                ['Ctrl + C / X / V', 'Copy / Cut / Paste Clip'],
-                ['Ctrl + Alt + V', 'Paste Attributes (FX & Keyframes)'],
-                ['\\  /  +  /  -', 'Zoom to Fit / Zoom In / Zoom Out'],
-                ['Space / J K L', 'Play-Pause / Shuttle Reverse-Stop-Fast'],
-                ['← / → / Ctrl+Z', 'Step 1 Frame / Undo & Redo'],
-              ].map(([k, desc]) => (
-                <div
-                  key={k}
-                  className="flex items-center justify-between gap-2 border-b border-[#2a2a2a] pb-1"
-                >
-                  <kbd className="shrink-0 rounded-[2px] border border-[#3d3d3d] bg-[#141414] px-1.5 py-0.5 font-mono text-[10px] text-[#4EA1FF]">
-                    {k}
-                  </kbd>
-                  <span className="truncate text-right text-[#bdbdbd]">{desc}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Premiere Keyboard Shortcuts panel (? / Ctrl+Alt+K) */}
+      <KeyboardShortcutsModal
+        open={showShortcutsModal}
+        onClose={() => setShowShortcutsModal(false)}
+      />
     </div>
   );
 }

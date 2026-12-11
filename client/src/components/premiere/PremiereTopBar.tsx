@@ -1,5 +1,8 @@
 import {
+  ArrowDownToLine,
+  ArrowUpToLine,
   Bookmark,
+  BoxSelect,
   Camera,
   Captions,
   ChevronDown,
@@ -13,6 +16,8 @@ import {
   Grid,
   Keyboard,
   LayoutGrid,
+  ListEnd,
+  ListStart,
   PlayCircle,
   Redo2,
   RotateCcw,
@@ -24,6 +29,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { EDIT_COMMAND_KEYS, type EditCommandId } from '../../lib/premiereShortcuts';
 import type { HardwareEncoderInfo } from '../../types/video';
 
 export type WorkspaceMode = 'import' | 'editing' | 'captions' | 'export';
@@ -35,6 +41,8 @@ interface PremiereTopBarProps {
   hasClipboard: boolean;
   hasSubtitles: boolean;
   hasBatch: boolean;
+  /** In and Out are both marked (Lift / Extract need them). */
+  hasInOut: boolean;
   isBusy: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -59,6 +67,7 @@ interface PremiereTopBarProps {
   onBatchExportAll: () => void;
   onDownloadSrt: () => void;
   onToggleShortcutsModal: () => void;
+  onRunEditCommand: (cmd: EditCommandId) => void;
 }
 
 type OpenMenu = 'file' | 'edit' | 'sequence' | 'export' | null;
@@ -70,6 +79,7 @@ export function PremiereTopBar({
   hasClipboard,
   hasSubtitles,
   hasBatch,
+  hasInOut,
   isBusy,
   canUndo,
   canRedo,
@@ -94,6 +104,7 @@ export function PremiereTopBar({
   onBatchExportAll,
   onDownloadSrt,
   onToggleShortcutsModal,
+  onRunEditCommand,
 }: PremiereTopBarProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -233,10 +244,30 @@ export function PremiereTopBar({
                 disabled={!hasClipboard || isBusy}
                 onClick={() => runAction(onPasteAtPlayhead)}
               />
+              <MenuItem
+                icon={<Clipboard className="h-3.5 w-3.5" />}
+                label="Paste Insert"
+                shortcut={EDIT_COMMAND_KEYS.paste_insert}
+                disabled={!hasClipboard || isBusy}
+                onClick={() => runAction(() => onRunEditCommand('paste_insert'))}
+              />
+              <MenuItem
+                icon={<BoxSelect className="h-3.5 w-3.5" />}
+                label="Select All"
+                shortcut={EDIT_COMMAND_KEYS.select_all}
+                disabled={!hasMedia}
+                onClick={() => runAction(() => onRunEditCommand('select_all'))}
+              />
+              <MenuItem
+                label="Deselect All"
+                shortcut={EDIT_COMMAND_KEYS.deselect_all}
+                disabled={!hasSelection}
+                onClick={() => runAction(() => onRunEditCommand('deselect_all'))}
+              />
               <div className="my-1 border-t border-[#343434]" />
               <MenuItem
                 icon={<Scissors className="h-3.5 w-3.5" />}
-                label="Add Edit (Cut at Playhead)"
+                label="Add Edit"
                 shortcut="Ctrl+K"
                 disabled={!hasMedia || isBusy}
                 onClick={() => runAction(onSplitAtPlayhead)}
@@ -266,6 +297,13 @@ export function PremiereTopBar({
                 disabled={!hasMedia || isBusy}
                 onClick={() => runAction(onResetFullDuration)}
               />
+              <div className="my-1 border-t border-[#343434]" />
+              <MenuItem
+                icon={<Keyboard className="h-3.5 w-3.5" />}
+                label="Keyboard Shortcuts…"
+                shortcut={EDIT_COMMAND_KEYS.shortcuts}
+                onClick={() => runAction(onToggleShortcutsModal)}
+              />
             </div>
           )}
         </div>
@@ -284,7 +322,35 @@ export function PremiereTopBar({
             Sequence
           </button>
           {openMenu === 'sequence' && (
-            <div className="absolute top-full left-0 mt-1 w-60 rounded-[3px] border border-[#3d3d3d] bg-[#252525] py-1 shadow-2xl">
+            <div className="absolute top-full left-0 mt-1 w-72 rounded-[3px] border border-[#3d3d3d] bg-[#252525] py-1 shadow-2xl">
+              {(
+                [
+                  { cmd: 'add_edit', label: 'Add Edit', icon: <Scissors className="h-3.5 w-3.5" /> },
+                  { cmd: 'add_edit_all', label: 'Add Edit to All Tracks', icon: <Scissors className="h-3.5 w-3.5" /> },
+                  { cmd: 'ripple_trim_prev', label: 'Ripple Trim Previous Edit to Playhead', icon: <ListStart className="h-3.5 w-3.5" />, sep: true },
+                  { cmd: 'ripple_trim_next', label: 'Ripple Trim Next Edit to Playhead', icon: <ListEnd className="h-3.5 w-3.5" /> },
+                  { cmd: 'lift', label: 'Lift (In → Out)', icon: <ArrowUpToLine className="h-3.5 w-3.5" />, needsInOut: true, sep: true },
+                  { cmd: 'extract', label: 'Extract (In → Out)', icon: <ArrowDownToLine className="h-3.5 w-3.5" />, needsInOut: true },
+                  { cmd: 'mark_clip', label: 'Mark Clip' },
+                  { cmd: 'go_prev_edit', label: 'Go to Previous Edit Point', sep: true },
+                  { cmd: 'go_next_edit', label: 'Go to Next Edit Point' },
+                  { cmd: 'select_at_playhead', label: 'Select Clip at Playhead' },
+                  { cmd: 'expand_tracks', label: 'Expand All Tracks', sep: true },
+                  { cmd: 'minimize_tracks', label: 'Minimize All Tracks' },
+                ] as Array<{ cmd: EditCommandId; label: string; icon?: React.ReactNode; needsInOut?: boolean; sep?: boolean }>
+              ).map((item) => (
+                <div key={item.cmd}>
+                  {item.sep && <div className="my-1 border-t border-[#343434]" />}
+                  <MenuItem
+                    icon={item.icon}
+                    label={item.label}
+                    shortcut={EDIT_COMMAND_KEYS[item.cmd]}
+                    disabled={!hasMedia || isBusy || (item.needsInOut === true && !hasInOut)}
+                    onClick={() => runAction(() => onRunEditCommand(item.cmd))}
+                  />
+                </div>
+              ))}
+              <div className="my-1 border-t border-[#343434]" />
               <MenuItem
                 icon={<Eye className="h-3.5 w-3.5" />}
                 label="3s Quality Compare Preview"
@@ -440,7 +506,7 @@ function MenuItem({
   disabled = false,
   onClick,
 }: {
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   label: string;
   shortcut?: string;
   disabled?: boolean;
@@ -454,7 +520,7 @@ function MenuItem({
       className="flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left text-[11px] text-[#dcdcdc] transition hover:bg-[#2680EB] hover:text-white disabled:pointer-events-none disabled:opacity-35"
     >
       <span className="flex items-center gap-2">
-        {icon}
+        {icon ?? <span className="inline-block h-3.5 w-3.5" />}
         <span>{label}</span>
       </span>
       {shortcut && <span className="font-mono text-[10px] opacity-65">{shortcut}</span>}

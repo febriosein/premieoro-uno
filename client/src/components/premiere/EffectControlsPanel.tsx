@@ -8,6 +8,8 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Circle,
   ClipboardCopy,
   ClipboardPaste,
@@ -15,6 +17,7 @@ import {
   Crop,
   FlipHorizontal2,
   FlipVertical2,
+  GripVertical,
   Link2,
   Maximize2,
   PanelRight,
@@ -27,13 +30,15 @@ import {
   Unlink2,
   Volume2,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { toEvenDimension } from '../../lib/bitratePreview';
+import { EFFECT_DRAG_MIME } from '../../lib/effectsBrowser';
 import {
-  EFFECTS_CATALOG,
+  createBuiltInPresetInstance,
   getEffectCatalogEntry,
   LUMETRI_LOOK_PRESETS,
   PARAMETRIC_EQ_PRESETS,
+  TRANSITIONS_CATALOG,
 } from '../../lib/effectsCatalog';
 import {
   evaluateClipProperty,
@@ -49,6 +54,8 @@ import {
   opDuplicateAppliedEffect,
   opMovePropertyKeyframe,
   opRemoveAppliedEffect,
+  opSetAppliedEffectsCollapsed,
+  reorderTargetIndex,
   opReorderAppliedEffect,
   opResetAppliedEffect,
   opResetFixedEffect,
@@ -69,6 +76,7 @@ import type {
   KeyframeInterpolation,
   SequenceSettings,
   SequenceState,
+  ShapeStyle,
   TimelineClip,
   TitleClipStyle,
   TransitionType,
@@ -85,7 +93,9 @@ import type {
   VideoEffectsConfig,
   VideoMetadata,
 } from '../../types/video';
+import { AddEffectMenu } from './AddEffectMenu';
 import { HotTextScrubber } from './HotTextScrubber';
+import { TimecodeField } from './TimecodeField';
 import {
   KeyframeInterpolationMenu,
   KeyframeLaneRow,
@@ -93,6 +103,9 @@ import {
   KeyframeValueGraph,
   type KeyframeMenuState,
 } from './KeyframeMiniTimeline';
+
+/** Drag type for reordering applied effects inside Effect Controls. */
+const FX_REORDER_MIME = 'application/x-mp4studio-fx-reorder';
 
 interface EffectControlsPanelProps {
   primaryMeta: VideoMetadata | null;
@@ -224,9 +237,15 @@ export function EffectControlsPanel({
   const [presetNameDraft, setPresetNameDraft] = useState('');
   const [lockAspect, setLockAspect] = useState(true);
   const [isDragOverFx, setIsDragOverFx] = useState(false);
+  // Selected applied effect (Delete removes it) — remembered per clip
+  const [fxSelection, setFxSelection] = useState<{ clipId: string; fxId: string } | null>(null);
+  const [panelFocused, setPanelFocused] = useState(false);
+  const [fxDrag, setFxDrag] = useState<{ id: string; overId: string | null; after: boolean } | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
   const [openFixed, setOpenFixed] = useState({
     text: true,
+    shape: true,
     motion: true,
     opacity: true,
     time: false,
@@ -252,6 +271,39 @@ export function EffectControlsPanel({
 
   const fv = clip ? getClipFixedVideo(clip) : null;
   const fa = clip ? getClipFixedAudio(clip) : null;
+  const selectedFxId =
+    clip && fxSelection?.clipId === clip.id && (clip.appliedEffects ?? []).some((f) => f.id === fxSelection.fxId)
+      ? fxSelection.fxId
+      : null;
+  const sequenceFps = settings.effects.fps ?? primaryMeta?.fps ?? 30;
+
+  const addEffectFromMenu = (type: AppliedEffectType) => {
+    if (!clip) return;
+    onCommitSequence((prev) => opAddAppliedEffect(prev, clip.id, type));
+  };
+
+  const anySectionOpen =
+    Object.values(openFixed).some(Boolean) || (clip?.appliedEffects ?? []).some((f) => !f.collapsed);
+  const setAllSectionsOpen = (open: boolean) => {
+    setOpenFixed((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(next) as Array<keyof typeof next>) next[k] = open;
+      return next;
+    });
+    if (clip && (clip.appliedEffects?.length ?? 0) > 0) {
+      onReplaceSilent((prev) => opSetAppliedEffectsCollapsed(prev, clip.id, !open));
+    }
+  };
+  const collapseAllButton = (
+    <button
+      type="button"
+      onClick={() => setAllSectionsOpen(!anySectionOpen)}
+      title={anySectionOpen ? 'Collapse all effects' : 'Expand all effects'}
+      className="rounded-[2px] p-0.5 text-[#8a8a8a] hover:bg-[#2c2c2c] hover:text-white"
+    >
+      {anySectionOpen ? <ChevronsDownUp className="h-3 w-3" /> : <ChevronsUpDown className="h-3 w-3" />}
+    </button>
+  );
 
   const seekClipLocal = (lt: number) => {
     if (!clip) return;
@@ -264,6 +316,190 @@ export function EffectControlsPanel({
   ) => {
     if (commit) onCommitSequence(updater);
     else onReplaceSilent(updater);
+  };
+
+  /** Shape layer edits: live while scrubbing, one undo step when released. */
+  const updateShape = (patch: Partial<ShapeStyle>, commit: boolean) => {
+    if (!clip?.shapeStyle) return;
+    const id = clip.id;
+    applySeqUpdate(commit, (prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === id && c.shapeStyle
+          ? {
+              ...c,
+              name: patch.shape ? (patch.shape === 'ellipse' ? 'Ellipse' : 'Rectangle') : c.name,
+              shapeStyle: { ...c.shapeStyle, ...patch },
+            }
+          : c
+      ),
+    }));
+  };
+  /** Records pending live edits (e.g. from a colour picker) as one undo step. */
+  const flushLiveEdits = () => onCommitSequence((prev) => prev);
+
+  const renderShapeControls = (sh: ShapeStyle) => {
+    const pct = (v: number) => Number((v * 100).toFixed(1));
+    const row = 'flex items-center justify-between gap-2 text-[10px]';
+    return (
+      <div className="space-y-1.5 bg-[#1a1a1a] p-2">
+        <div className={row}>
+          <span className="text-[#8c8c8c]">Shape</span>
+          <div className="flex gap-0.5">
+            {(['rectangle', 'ellipse'] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                disabled={disabled}
+                onClick={() => updateShape({ shape: k }, true)}
+                title={k === 'ellipse' ? 'Ellipse' : 'Rectangle'}
+                className={`inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 ${
+                  sh.shape === k ? 'bg-[#2680EB] text-white' : 'bg-[#242424] text-[#9a9a9a] hover:text-white'
+                }`}
+              >
+                {k === 'ellipse' ? <Circle className="h-3 w-3" /> : <Square className="h-3 w-3" />}
+                {k === 'ellipse' ? 'Ellipse' : 'Rectangle'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className={row}>
+          <label className="flex items-center gap-1.5 text-[#b4b4b4]">
+            <input
+              type="checkbox"
+              disabled={disabled}
+              checked={sh.fillEnabled}
+              onChange={(e) => updateShape({ fillEnabled: e.target.checked }, true)}
+              className="accent-[#2680EB]"
+            />
+            Fill
+          </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="color"
+              aria-label="Fill color"
+              disabled={disabled || !sh.fillEnabled}
+              value={sh.fillColor}
+              onChange={(e) => updateShape({ fillColor: e.target.value }, false)}
+              onBlur={flushLiveEdits}
+              className="h-5 w-7 cursor-pointer rounded-[2px] border border-[#3a3a3a] bg-transparent p-0 disabled:opacity-40 [&::-webkit-color-swatch]:rounded-[1px] [&::-webkit-color-swatch]:border-0 [&::-webkit-color-swatch-wrapper]:p-0.5"
+            />
+            <HotTextScrubber
+              value={pct(sh.fillOpacity)}
+              min={0}
+              max={100}
+              step={1}
+              unit="%"
+              disabled={disabled || !sh.fillEnabled}
+              onChange={(v, commit) => updateShape({ fillOpacity: v / 100 }, commit)}
+            />
+          </div>
+        </div>
+
+        <div className={row}>
+          <label className="flex items-center gap-1.5 text-[#b4b4b4]">
+            <input
+              type="checkbox"
+              disabled={disabled}
+              checked={sh.strokeEnabled}
+              onChange={(e) => updateShape({ strokeEnabled: e.target.checked }, true)}
+              className="accent-[#2680EB]"
+            />
+            Stroke
+          </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="color"
+              aria-label="Stroke color"
+              disabled={disabled || !sh.strokeEnabled}
+              value={sh.strokeColor}
+              onChange={(e) => updateShape({ strokeColor: e.target.value }, false)}
+              onBlur={flushLiveEdits}
+              className="h-5 w-7 cursor-pointer rounded-[2px] border border-[#3a3a3a] bg-transparent p-0 disabled:opacity-40 [&::-webkit-color-swatch]:rounded-[1px] [&::-webkit-color-swatch]:border-0 [&::-webkit-color-swatch-wrapper]:p-0.5"
+            />
+            <HotTextScrubber
+              value={sh.strokeWidth}
+              min={0}
+              max={200}
+              step={1}
+              unit="px"
+              disabled={disabled || !sh.strokeEnabled}
+              onChange={(v, commit) => updateShape({ strokeWidth: v }, commit)}
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-[#262626] pt-1.5 text-[10px]">
+          {(
+            [
+              ['Center X', pct(sh.x + sh.w / 2), (v: number) => ({ x: v / 100 - sh.w / 2 })],
+              ['Center Y', pct(sh.y + sh.h / 2), (v: number) => ({ y: v / 100 - sh.h / 2 })],
+              ['Width', pct(sh.w), (v: number) => ({ w: v / 100, x: sh.x + sh.w / 2 - v / 200 })],
+              ['Height', pct(sh.h), (v: number) => ({ h: v / 100, y: sh.y + sh.h / 2 - v / 200 })],
+            ] as Array<[string, number, (v: number) => Partial<ShapeStyle>]>
+          ).map(([label, value, toPatch]) => (
+            <div key={label} className="flex items-center justify-between gap-1">
+              <span className="text-[#8c8c8c]">{label}</span>
+              <HotTextScrubber
+                value={value}
+                min={label.startsWith('Center') ? -50 : 1}
+                max={label.startsWith('Center') ? 150 : 200}
+                step={0.5}
+                unit="%"
+                disabled={disabled}
+                onChange={(v, commit) => updateShape(toPatch(v), commit)}
+              />
+            </div>
+          ))}
+          {sh.shape === 'rectangle' && (
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[#8c8c8c]">Roundness</span>
+              <HotTextScrubber
+                value={sh.cornerRadius}
+                min={0}
+                max={540}
+                step={1}
+                unit="px"
+                disabled={disabled}
+                onChange={(v, commit) => updateShape({ cornerRadius: v }, commit)}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-1 pt-0.5">
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => updateShape({ x: 0.5 - sh.w / 2, y: 0.5 - sh.h / 2 }, true)}
+            className="rounded-[2px] bg-[#242424] px-1.5 py-0.5 text-[10px] text-[#b4b4b4] hover:bg-[#2680EB] hover:text-white"
+          >
+            Center in Frame
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => updateShape({ x: 0, y: 0, w: 1, h: 1 }, true)}
+            className="rounded-[2px] bg-[#242424] px-1.5 py-0.5 text-[10px] text-[#b4b4b4] hover:bg-[#2680EB] hover:text-white"
+          >
+            Fill Frame
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => updateShape({ x: 0, y: 0.72, w: 1, h: 0.2 }, true)}
+            title="Full-width bar in the lower third (for a title behind text)"
+            className="rounded-[2px] bg-[#242424] px-1.5 py-0.5 text-[10px] text-[#b4b4b4] hover:bg-[#2680EB] hover:text-white"
+          >
+            Lower-Third Bar
+          </button>
+        </div>
+        <p className="text-[9px] leading-snug text-[#6f6f6f]">
+          Sizes are in % of the frame; stroke and roundness in pixels at 1080p. Motion, Opacity and Video Effects below also apply to the shape.
+        </p>
+      </div>
+    );
   };
 
   const toggleGraph = (propPath: string) =>
@@ -487,12 +723,6 @@ export function EffectControlsPanel({
     );
   };
 
-  const compatibleCatalog = clip
-    ? EFFECTS_CATALOG.filter((e) =>
-        clip.kind === 'audio' ? e.category === 'audio' : e.category === 'video'
-      )
-    : [];
-
   const srcW = primaryMeta?.displayWidth || 1280;
   const srcH = primaryMeta?.displayHeight || 720;
   const aspectRatio = srcW / srcH;
@@ -501,6 +731,27 @@ export function EffectControlsPanel({
 
   return (
     <div
+      ref={rootRef}
+      tabIndex={-1}
+      onFocus={() => setPanelFocused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPanelFocused(false);
+      }}
+      onKeyDown={(e) => {
+        if (!clip || !selectedFxId || disabled) return;
+        if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+        const t = e.target as HTMLElement;
+        if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable) return;
+        // Delete the selected effect — not the clip (the Timeline's Delete never sees this key)
+        e.preventDefault();
+        e.stopPropagation();
+        const list = clip.appliedEffects ?? [];
+        const idx = list.findIndex((f) => f.id === selectedFxId);
+        const nextSel = list[idx + 1]?.id ?? list[idx - 1]?.id ?? null;
+        onCommitSequence((prev) => opRemoveAppliedEffect(prev, clip.id, selectedFxId));
+        setFxSelection(nextSel ? { clipId: clip.id, fxId: nextSel } : null);
+        rootRef.current?.focus();
+      }}
       onDragOver={(e) => {
         if (!clip || !e.dataTransfer.types.includes('application/x-mp4studio-effect')) return;
         e.preventDefault();
@@ -508,13 +759,18 @@ export function EffectControlsPanel({
       }}
       onDragLeave={() => setIsDragOverFx(false)}
       onDrop={(e) => {
-        const fxType = e.dataTransfer.getData('application/x-mp4studio-effect') as AppliedEffectType;
+        const fxType = e.dataTransfer.getData(EFFECT_DRAG_MIME.effect) as AppliedEffectType;
         setIsDragOverFx(false);
         if (!fxType || !clip) return;
         e.preventDefault();
-        onCommitSequence((prev) => opAddAppliedEffect(prev, clip.id, fxType));
+        const builtIn = e.dataTransfer.getData(EFFECT_DRAG_MIME.builtInPreset);
+        const [presetKind, presetKey = ''] = builtIn.split(':');
+        const effect =
+          (builtIn && createBuiltInPresetInstance(presetKind === 'eq' ? 'eq' : 'look', presetKey)) || fxType;
+        // opAddAppliedEffect ignores effects that don't fit the clip (video FX on audio and vice versa)
+        onCommitSequence((prev) => opAddAppliedEffect(prev, clip.id, effect));
       }}
-      className={`flex min-h-0 flex-1 flex-col overflow-hidden text-[11px] ${
+      className={`flex min-h-0 flex-1 flex-col overflow-hidden text-[11px] outline-none ${
         isDragOverFx ? 'ring-2 ring-inset ring-[#2680EB]' : ''
       }`}
     >
@@ -527,7 +783,7 @@ export function EffectControlsPanel({
                 {clip.trackId}
               </span>
               <span className="truncate text-[10px] font-semibold text-[#e6e6e6]">
-                {clip.kind === 'text' ? clip.titleStyle?.text || 'Title' : clip.name}
+                {clip.kind === 'text' && !clip.shapeStyle ? clip.titleStyle?.text || 'Title' : clip.name}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
@@ -626,32 +882,23 @@ export function EffectControlsPanel({
             {/* Section Divider: VIDEO EFFECTS */}
             <div className="flex items-center justify-between border-b border-[#2a2a2a] bg-[#191919] px-2 py-1 text-[9px] font-semibold uppercase tracking-wider text-[#888888]">
               <span>Video Effects</span>
-              <div className="relative">
+              <div className="relative flex items-center gap-1">
+                {collapseAllButton}
                 <button
                   type="button"
                   disabled={disabled}
                   onClick={() => setAddFxOpen((v) => !v)}
+                  title="Add a video effect to this clip (searchable)"
                   className="inline-flex items-center gap-0.5 rounded-[2px] bg-[#2680EB]/25 px-1.5 py-[1px] text-[9px] font-medium normal-case text-[#7ec2ff] hover:bg-[#2680EB] hover:text-white"
                 >
                   <Plus className="h-2.5 w-2.5" /> Add FX
                 </button>
                 {addFxOpen && (
-                  <div className="absolute top-full right-0 z-40 mt-1 w-44 rounded-[3px] border border-[#3d3d3d] bg-[#252525] py-1 shadow-2xl">
-                    {compatibleCatalog.map((item) => (
-                      <button
-                        key={item.type}
-                        type="button"
-                        onClick={() => {
-                          onCommitSequence((prev) => opAddAppliedEffect(prev, clip.id, item.type));
-                          setAddFxOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between px-2.5 py-1 text-left text-[10px] normal-case text-[#dddddd] hover:bg-[#2680EB] hover:text-white"
-                      >
-                        <span>{item.name}</span>
-                        <span className="text-[8px] opacity-60">{item.folder}</span>
-                      </button>
-                    ))}
-                  </div>
+                  <AddEffectMenu
+                    category="video"
+                    onPick={(type) => addEffectFromMenu(type)}
+                    onClose={() => setAddFxOpen(false)}
+                  />
                 )}
               </div>
             </div>
@@ -825,6 +1072,18 @@ export function EffectControlsPanel({
                     </div>
                   </div>
                 </div>
+              </EffectHeader>
+            )}
+
+            {/* SHAPE (Rectangle / Ellipse tool graphics) */}
+            {clip.kind === 'text' && clip.shapeStyle && (
+              <EffectHeader
+                title={clip.shapeStyle.shape === 'ellipse' ? 'Shape (Ellipse)' : 'Shape (Rectangle)'}
+                open={openFixed.shape}
+                showMiniTimeline={showMiniTimeline}
+                onToggleOpen={() => setOpenFixed((p) => ({ ...p, shape: !p.shape }))}
+              >
+                {renderShapeControls(clip.shapeStyle)}
               </EffectHeader>
             )}
 
@@ -1295,9 +1554,11 @@ export function EffectControlsPanel({
                       className="w-full rounded-[2px] border border-[#3a3a3a] bg-[#141414] px-1 py-0.5 text-[10px] text-[#dcdcdc]"
                     >
                       <option value="none">None</option>
-                      <option value="cross_dissolve">Cross Dissolve</option>
-                      <option value="dip_to_black">Dip to Black</option>
-                      <option value="dip_to_white">Dip to White</option>
+                      {TRANSITIONS_CATALOG.filter((t) => t.category === 'video').map((t) => (
+                        <option key={t.type} value={t.type}>
+                          {t.name}
+                        </option>
+                      ))}
                     </select>
                   </div>
                   <div>
@@ -1316,9 +1577,11 @@ export function EffectControlsPanel({
                       className="w-full rounded-[2px] border border-[#3a3a3a] bg-[#141414] px-1 py-0.5 text-[10px] text-[#dcdcdc]"
                     >
                       <option value="none">None</option>
-                      <option value="cross_dissolve">Cross Dissolve</option>
-                      <option value="dip_to_black">Dip to Black</option>
-                      <option value="dip_to_white">Dip to White</option>
+                      {TRANSITIONS_CATALOG.filter((t) => t.category === 'video').map((t) => (
+                        <option key={t.type} value={t.type}>
+                          {t.name}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -1332,32 +1595,23 @@ export function EffectControlsPanel({
           <>
             <div className="flex items-center justify-between border-b border-[#2a2a2a] bg-[#191919] px-2 py-1 text-[9px] font-semibold uppercase tracking-wider text-[#888888]">
               <span>Audio Effects</span>
-              <div className="relative">
+              <div className="relative flex items-center gap-1">
+                {collapseAllButton}
                 <button
                   type="button"
                   disabled={disabled}
                   onClick={() => setAddFxOpen((v) => !v)}
+                  title="Add an audio effect to this clip (searchable)"
                   className="inline-flex items-center gap-0.5 rounded-[2px] bg-[#2F8F6B]/30 px-1.5 py-[1px] text-[9px] font-medium normal-case text-emerald-300 hover:bg-[#2F8F6B] hover:text-white"
                 >
                   <Plus className="h-2.5 w-2.5" /> Add Audio FX
                 </button>
                 {addFxOpen && (
-                  <div className="absolute top-full right-0 z-40 mt-1 w-48 rounded-[3px] border border-[#3d3d3d] bg-[#252525] py-1 shadow-2xl">
-                    {compatibleCatalog.map((item) => (
-                      <button
-                        key={item.type}
-                        type="button"
-                        onClick={() => {
-                          onCommitSequence((prev) => opAddAppliedEffect(prev, clip.id, item.type));
-                          setAddFxOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between px-2.5 py-1 text-left text-[10px] normal-case text-[#dddddd] hover:bg-[#2680EB] hover:text-white"
-                      >
-                        <span>{item.name}</span>
-                        <span className="text-[8px] opacity-60">{item.folder}</span>
-                      </button>
-                    ))}
-                  </div>
+                  <AddEffectMenu
+                    category="audio"
+                    onPick={(type) => addEffectFromMenu(type)}
+                    onClose={() => setAddFxOpen(false)}
+                  />
                 )}
               </div>
             </div>
@@ -1495,13 +1749,77 @@ export function EffectControlsPanel({
           <div>
             {(clip.appliedEffects ?? []).map((fx, fxIdx, allFx) => {
               const schema = getEffectCatalogEntry(fx.type);
+              const isSelectedFx = selectedFxId === fx.id;
+              const dropHere = fxDrag && fxDrag.overId === fx.id && fxDrag.id !== fx.id;
               return (
-                <EffectHeader
+                <div
                   key={fx.id}
+                  data-fx-wrapper=""
+                  tabIndex={-1}
+                  onMouseDown={() => setFxSelection({ clipId: clip.id, fxId: fx.id })}
+                  onFocus={() => setFxSelection({ clipId: clip.id, fxId: fx.id })}
+                  onDragOver={(e) => {
+                    if (!fxDrag || !e.dataTransfer.types.includes(FX_REORDER_MIME)) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const after = e.clientY > rect.top + rect.height / 2;
+                    if (fxDrag.overId !== fx.id || fxDrag.after !== after) setFxDrag({ ...fxDrag, overId: fx.id, after });
+                  }}
+                  onDrop={(e) => {
+                    const draggedId = e.dataTransfer.getData(FX_REORDER_MIME);
+                    if (!draggedId) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const from = allFx.findIndex((f) => f.id === draggedId);
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const to = reorderTargetIndex(from, fxIdx, e.clientY > rect.top + rect.height / 2);
+                    setFxDrag(null);
+                    if (from >= 0 && to !== from) {
+                      onCommitSequence((prev) => opReorderAppliedEffect(prev, clip.id, draggedId, to));
+                    }
+                  }}
+                  className={`relative outline-none ${fxDrag?.id === fx.id ? 'opacity-50' : ''}`}
+                >
+                {dropHere && (
+                  <div
+                    className={`pointer-events-none absolute right-0 left-0 z-20 h-[2px] bg-[#4EA1FF] ${
+                      fxDrag.after ? 'bottom-0' : 'top-0'
+                    }`}
+                  />
+                )}
+                <EffectHeader
                   title={fx.name}
                   open={!fx.collapsed}
                   enabled={fx.enabled}
+                  highlighted={isSelectedFx && panelFocused}
+                  titleTooltip="Click to select (Delete removes it) · drag the grip to reorder"
+                  leading={
+                    <span
+                      draggable={!disabled}
+                      onDragStart={(e) => {
+                        e.stopPropagation();
+                        e.dataTransfer.setData(FX_REORDER_MIME, fx.id);
+                        e.dataTransfer.effectAllowed = 'move';
+                        const wrapper = (e.currentTarget as HTMLElement).closest('[data-fx-wrapper]');
+                        if (wrapper) e.dataTransfer.setDragImage(wrapper, 12, 12);
+                        setFxDrag({ id: fx.id, overId: null, after: false });
+                      }}
+                      onDragEnd={() => setFxDrag(null)}
+                      title="Drag to reorder — effects render from top to bottom"
+                      className="flex cursor-grab items-center text-[#5e5e5e] hover:text-[#bdbdbd] active:cursor-grabbing"
+                    >
+                      <GripVertical className="h-3 w-3" />
+                    </span>
+                  }
                   showMiniTimeline={showMiniTimeline}
+                  onClickTitle={() => {
+                    setFxSelection({ clipId: clip.id, fxId: fx.id });
+                    if (fx.collapsed) {
+                      onCommitSequence((prev) => opToggleAppliedEffectCollapsed(prev, clip.id, fx.id));
+                    }
+                  }}
                   onToggleOpen={() =>
                     onCommitSequence((prev) => opToggleAppliedEffectCollapsed(prev, clip.id, fx.id))
                   }
@@ -1689,6 +2007,7 @@ export function EffectControlsPanel({
                     );
                   })}
                 </EffectHeader>
+                </div>
               );
             })}
           </div>
@@ -1923,8 +2242,13 @@ export function EffectControlsPanel({
                   >
                     <option value="">Source</option>
                     <option value="60">60</option>
+                    <option value="59.94">59.94</option>
+                    <option value="50">50</option>
                     <option value="30">30</option>
+                    <option value="29.97">29.97</option>
+                    <option value="25">25</option>
                     <option value="24">24</option>
+                    <option value="23.976">23.976</option>
                     <option value="15">15</option>
                   </select>
                 </div>
@@ -1941,6 +2265,8 @@ export function EffectControlsPanel({
                     className="rounded-[2px] border border-[#3a3a3a] bg-[#141414] px-1.5 py-0.5 text-[10px] text-[#dcdcdc]"
                   >
                     <option value="auto">Auto</option>
+                    <option value="320k">320k</option>
+                    <option value="256k">256k</option>
                     <option value="192k">192k</option>
                     <option value="128k">128k</option>
                     <option value="96k">96k</option>
@@ -1973,9 +2299,19 @@ export function EffectControlsPanel({
       </div>
 
       {/* Bottom Mini Timeline Zoom Bar */}
-      {clip && showMiniTimeline && (
-        <div className="flex h-[20px] shrink-0 items-center justify-between border-t border-[#2a2a2a] bg-[#1c1c1c] px-2 text-[9px] text-[#7c7c7c]">
-          <span>Drag blue values · Right-click ◆ for Bezier</span>
+      {clip && (
+        <div className="flex h-[22px] shrink-0 items-center justify-between gap-2 border-t border-[#2a2a2a] bg-[#1c1c1c] px-1 text-[9px] text-[#7c7c7c]">
+          <TimecodeField
+            time={currentTime}
+            fps={sequenceFps}
+            useHours={false}
+            onCommit={(t) => onSeek(Number(t.toFixed(3)))}
+            className="text-[10px]"
+          />
+          <span className="min-w-0 flex-1 truncate">
+            {showMiniTimeline ? 'Drag blue values · Right-click ◆ for Bezier · ' : ''}Del removes the selected effect
+          </span>
+          {showMiniTimeline && (
           <div className="flex items-center gap-1">
             <span>Zoom</span>
             <input
@@ -1988,6 +2324,7 @@ export function EffectControlsPanel({
               className="pr-slider w-14"
             />
           </div>
+          )}
         </div>
       )}
 
@@ -2024,12 +2361,15 @@ function EffectHeader({
   onToggleBypass,
   onReset,
   extraActions,
+  leading,
   children,
 }: {
   title: string;
   open: boolean;
   enabled?: boolean;
   highlighted?: boolean;
+  /** Rendered before the twirl arrow (e.g. a drag grip). */
+  leading?: React.ReactNode;
   showMiniTimeline: boolean;
   titleTooltip?: string;
   onToggleOpen: () => void;
@@ -2048,6 +2388,7 @@ function EffectHeader({
       >
         <div className="flex min-w-0 flex-1 items-center justify-between gap-1 px-1.5">
           <div className="flex min-w-0 items-center gap-1">
+            {leading}
             <button
               type="button"
               onClick={onToggleOpen}

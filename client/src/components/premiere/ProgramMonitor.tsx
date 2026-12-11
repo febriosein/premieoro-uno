@@ -24,11 +24,13 @@ import type {
   OpacityMaskConfig,
   PremiereToolId,
   SequenceState,
+  ShapeKind,
   TimelineClip,
 } from '../../types/sequence';
 import type { CropConfig, SubtitleCue, VideoMetadata } from '../../types/video';
 import { CropOverlay } from '../CropOverlay';
 import { MotionTransformOverlay } from './MotionTransformOverlay';
+import { ShapeDrawOverlay, ShapeGraphicLayer, useContainedFrame } from './ShapeGraphics';
 
 interface ProgramMonitorProps {
   v1VideoRef: RefObject<HTMLVideoElement | null>;
@@ -78,6 +80,8 @@ interface ProgramMonitorProps {
   ) => void;
   onUpdateSelectedMask: (patch: Partial<OpacityMaskConfig>, commit: boolean) => void;
   onAddTitleAtPlayhead: () => void;
+  /** Rectangle / Ellipse tool finished a drag (box normalized to the frame). */
+  onDrawShape: (shape: ShapeKind, rect: { x: number; y: number; w: number; h: number }) => void;
   onSnapshot: (mode: 'frame' | 'best_thumbnail' | 'contact_sheet') => void;
   onGenerateSamplePreview: () => void;
 }
@@ -163,11 +167,20 @@ export function ProgramMonitor({
   onUpdateSelectedMotion,
   onUpdateSelectedMask,
   onAddTitleAtPlayhead,
+  onDrawShape,
   onSnapshot,
   onGenerateSamplePreview,
 }: ProgramMonitorProps) {
   const [showSafeMargins, setShowSafeMargins] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
+  const frameAspect =
+    primaryMeta && primaryMeta.displayWidth > 0 && primaryMeta.displayHeight > 0
+      ? primaryMeta.displayWidth / primaryMeta.displayHeight
+      : 16 / 9;
+  const frameBox = useContainedFrame(stageEl, frameAspect);
+  const shapeTool: ShapeKind | null =
+    activeTool === 'rectangle' || activeTool === 'ellipse' ? activeTool : null;
 
   const hasAnyMedia = sequence.clips.length > 0 || Boolean(primaryMeta);
   const c1Track = sequence.tracks.find((t) => t.id === 'C1');
@@ -335,7 +348,18 @@ export function ProgramMonitor({
             )}
           </div>
         ) : (
-          <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
+          <div ref={setStageEl} className="relative flex h-full w-full items-center justify-center overflow-hidden">
+            {/* Colour-matrix filters referenced by the layers' CSS filter (Tint effect) */}
+            <svg aria-hidden width="0" height="0" className="pointer-events-none absolute">
+              <defs>
+                {[...(v1Layer?.fx.svgFilters ?? []), ...(v2Layer?.fx.svgFilters ?? []), ...activeTitles.flatMap((t) => t.fx.svgFilters)].map((flt) => (
+                  <filter key={flt.id} id={flt.id} colorInterpolationFilters="sRGB">
+                    <feColorMatrix type="matrix" values={flt.values} />
+                  </filter>
+                ))}
+              </defs>
+            </svg>
+
             {/* Layer 1: V1 Base Video */}
             <video
               ref={v1VideoRef}
@@ -443,9 +467,31 @@ export function ProgramMonitor({
             )}
 
             {/* Layer 3: V3 Essential Graphics Title Clips (with Animated Motion + FX!) */}
+            {/* Shape graphics (Rectangle / Ellipse tools): on V1 they sit under V2, otherwise under titles */}
+            {frameBox &&
+              activeTitles.map(({ clip, opacity, fx }) =>
+                clip.shapeStyle ? (
+                  <ShapeGraphicLayer
+                    key={`shape-${clip.id}`}
+                    frame={frameBox}
+                    aspect={frameAspect}
+                    shape={clip.shapeStyle}
+                    zIndex={clip.trackId === 'V1' ? 6 : 15}
+                    style={{
+                      opacity: Math.max(0, Math.min(1, opacity)),
+                      transform: buildFxTransform(fx) || undefined,
+                      transformOrigin: `${50 + fx.anchorX / 2}% ${50 + fx.anchorY / 2}%`,
+                      filter: fx.cssFilter || undefined,
+                      clipPath: fx.clipPath,
+                      mixBlendMode: blendModeToCss(fx.blendMode),
+                    }}
+                  />
+                ) : null
+              )}
+
             {activeTitles.map(({ clip, opacity, fx }) => {
               const st = clip.titleStyle;
-              if (!st) return null;
+              if (!st || !st.text.trim()) return null;
               const boxHex = (st.boxColor ?? '#000000').replace(/^#/, '');
               const br = parseInt(boxHex.slice(0, 2) || '00', 16);
               const bg = parseInt(boxHex.slice(2, 4) || '00', 16);
@@ -530,6 +576,21 @@ export function ProgramMonitor({
                 onUpdateMotion={onUpdateSelectedMotion}
                 onUpdateMask={onUpdateSelectedMask}
               />
+            )}
+
+            {/* Rectangle / Ellipse tool drawing surface */}
+            {shapeTool && frameBox && !disabled && (
+              <ShapeDrawOverlay
+                frame={frameBox}
+                aspect={frameAspect}
+                shape={shapeTool}
+                onDraw={(rect) => onDrawShape(shapeTool, rect)}
+              />
+            )}
+            {shapeTool && (
+              <div className="pointer-events-none absolute top-2 left-2 z-50 rounded-[2px] bg-[#2680EB]/85 px-2 py-0.5 text-[10px] font-medium text-white">
+                {shapeTool === 'ellipse' ? 'Ellipse' : 'Rectangle'} Tool: drag to draw · Shift = {shapeTool === 'ellipse' ? 'circle' : 'square'}
+              </div>
             )}
 
             {/* Type Tool Helper Hint */}

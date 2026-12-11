@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { tintMatrix, toFeColorMatrixValues } from '../lib/colorMatrix';
 import { evaluateClipProperty } from '../lib/keyframeEngine';
+import {
+  audioFadeGain,
+  edgeTransitionProgress,
+  slideOffsetPercent,
+  transitionClipPath,
+} from '../lib/transitionMath';
 import {
   getClipDuration,
   getClipEnd,
@@ -32,6 +39,8 @@ export interface EvaluatedVisualFx {
   vignetteAmount: number;
   filmGrainAmount: number;
   ultraKey: { keyColor: string; similarity: number; blend: number } | null;
+  /** SVG colour-matrix filters referenced from cssFilter as url(#id) (e.g. Tint). */
+  svgFilters: Array<{ id: string; values: string }>;
 }
 
 export interface ActiveVideoLayer {
@@ -127,6 +136,9 @@ function evaluateVisualEffects(
     : 0;
 
   const filterParts: string[] = [];
+  const svgFilters: Array<{ id: string; values: string }> = [];
+  let effectFlipH = false;
+  let effectFlipV = false;
   let clipPath: string | undefined;
   let vignetteAmount = 0;
   let filmGrainAmount = 0;
@@ -201,6 +213,35 @@ function evaluateVisualEffects(
         filterParts.push(`drop-shadow(${dx}px ${dy}px ${soft}px rgba(${rC},${gC},${bC},${op.toFixed(2)}))`);
       } else if (fx.type === 'film_grain') {
         filmGrainAmount = Math.max(filmGrainAmount, num('amount', 0));
+      } else if (fx.type === 'brightness_contrast' || fx.type === 'procamp') {
+        const isProc = fx.type === 'procamp';
+        const bright = 1 + num('brightness', 0) / 100;
+        const contrast = isProc ? num('contrast', 100) / 100 : 1 + num('contrast', 0) / 100;
+        if (Math.abs(bright - 1) > 0.005) filterParts.push(`brightness(${Math.max(0, bright).toFixed(3)})`);
+        if (Math.abs(contrast - 1) > 0.005) filterParts.push(`contrast(${Math.max(0, contrast).toFixed(3)})`);
+        if (isProc) {
+          const hue = num('hue', 0);
+          const sat = num('saturation', 100) / 100;
+          if (Math.abs(hue) > 0.05) filterParts.push(`hue-rotate(${hue.toFixed(1)}deg)`);
+          if (Math.abs(sat - 1) > 0.005) filterParts.push(`saturate(${Math.max(0, sat).toFixed(3)})`);
+        }
+      } else if (fx.type === 'black_white') {
+        filterParts.push('grayscale(1)');
+      } else if (fx.type === 'invert') {
+        const amt = Math.max(0, Math.min(1, num('amount', 100) / 100));
+        if (amt > 0.005) filterParts.push(`invert(${amt.toFixed(3)})`);
+      } else if (fx.type === 'tint') {
+        const amt = Math.max(0, Math.min(1, num('amount', 100) / 100));
+        if (amt > 0.005) {
+          const id = `fxm-${fx.id}`;
+          const m = tintMatrix(String(fx.params.mapBlack ?? '#000000'), String(fx.params.mapWhite ?? '#ffffff'), amt);
+          svgFilters.push({ id, values: toFeColorMatrixValues(m) });
+          filterParts.push(`url(#${id})`);
+        }
+      } else if (fx.type === 'horizontal_flip') {
+        effectFlipH = !effectFlipH;
+      } else if (fx.type === 'vertical_flip') {
+        effectFlipV = !effectFlipV;
       } else if (fx.type === 'ultra_key') {
         ultraKey = {
           keyColor: String(fx.params.keyColor ?? '#00b140'),
@@ -219,8 +260,8 @@ function evaluateVisualEffects(
     rotation,
     anchorX,
     anchorY,
-    flipH: motionOn ? clip.transform.flipH : false,
-    flipV: motionOn ? clip.transform.flipV : false,
+    flipH: (motionOn ? clip.transform.flipH : false) !== effectFlipH,
+    flipV: (motionOn ? clip.transform.flipV : false) !== effectFlipV,
     blendMode: fv.opacityEnabled && !globalFxMuted ? fv.blendMode : 'normal',
     mask: fv.mask,
     cssFilter: filterParts.join(' '),
@@ -228,6 +269,7 @@ function evaluateVisualEffects(
     vignetteAmount,
     filmGrainAmount,
     ultraKey,
+    svgFilters,
   };
 }
 
@@ -236,7 +278,15 @@ function evaluateClipVisualEnvelope(
   localTime: number,
   clipDur: number,
   globalFxMuted: boolean
-): { opacity: number; dipColor: 'black' | 'white' | null; dipOpacity: number } {
+): {
+  opacity: number;
+  dipColor: 'black' | 'white' | null;
+  dipOpacity: number;
+  /** Wipe / Barn Doors / Iris reveal mask while a shape transition runs. */
+  clipPath?: string;
+  /** Slide transition offset (percent of frame width). */
+  slideX?: number;
+} {
   const fv = getClipFixedVideo(clip);
   const basePct =
     fv.opacityEnabled && !globalFxMuted
@@ -279,7 +329,20 @@ function evaluateClipVisualEnvelope(
     }
   }
 
-  return { opacity, dipColor, dipOpacity };
+  let clipPath: string | undefined;
+  let slideX = 0;
+  if (!globalFxMuted) {
+    for (const edge of ['in', 'out'] as const) {
+      const tr = edge === 'in' ? clip.transitionIn : clip.transitionOut;
+      if (tr.type === 'none' || tr.duration <= 0) continue;
+      const p = edgeTransitionProgress(edge, localTime, clipDur, tr.duration);
+      if (p === null) continue;
+      if (tr.type === 'slide') slideX += slideOffsetPercent(p);
+      else clipPath = transitionClipPath(tr.type, p) ?? clipPath;
+    }
+  }
+
+  return { opacity, dipColor, dipOpacity, clipPath, slideX: slideX || undefined };
 }
 
 function evaluateClipAudioDsp(
@@ -305,18 +368,12 @@ function evaluateClipAudioDsp(
   const combinedDb = db + avgChDb;
   let gain = combinedDb <= -47.5 ? 0 : Math.pow(10, combinedDb / 20);
 
-  if (clip.transitionIn.type !== 'none' && clip.transitionIn.duration > 0) {
-    const td = Math.min(clip.transitionIn.duration, clipDur / 2);
-    if (localTime < td) {
-      gain *= Math.max(0, Math.min(1, localTime / Math.max(0.01, td)));
-    }
-  }
-  if (clip.transitionOut.type !== 'none' && clip.transitionOut.duration > 0) {
-    const td = Math.min(clip.transitionOut.duration, clipDur / 2);
-    const rem = clipDur - localTime;
-    if (rem < td) {
-      gain *= Math.max(0, Math.min(1, rem / Math.max(0.01, td)));
-    }
+  // Fade curves match FFmpeg afade (Constant Power = qsin, Exponential = exp, else linear)
+  for (const edge of ['in', 'out'] as const) {
+    const tr = edge === 'in' ? clip.transitionIn : clip.transitionOut;
+    if (tr.type === 'none' || tr.duration <= 0) continue;
+    const p = edgeTransitionProgress(edge, localTime, clipDur, tr.duration);
+    if (p !== null) gain *= audioFadeGain(tr.type, p);
   }
 
   let balance =
@@ -326,8 +383,14 @@ function evaluateClipAudioDsp(
   // Reflect channel imbalance into stereo panner preview as well
   balance = Math.max(-100, Math.min(100, balance + (rightDb - leftDb) * 2.5));
 
+  if (!globalFxMuted) {
+    for (const fx of clip.appliedEffects ?? []) {
+      if (fx.enabled && fx.type === 'amplify') gain *= Math.pow(10, (Number(fx.params.gain ?? 0) || 0) / 20);
+    }
+  }
+
   const dsp: EvaluatedAudioDsp = {
-    gain: Math.max(0, Math.min(4, gain)),
+    gain: Math.max(0, Math.min(8, gain)),
     pan: Math.max(-1, Math.min(1, balance / 100)),
     eqLowDb: 0,
     eqMidFreq: 1200,
@@ -355,6 +418,10 @@ function evaluateClipAudioDsp(
         dsp.eqMidFreq = Math.max(200, Math.min(6000, num('midFreq', 1200)));
         dsp.eqMidDb += num('midGain', 0);
         dsp.eqHighDb += num('highGain', 0);
+      } else if (fx.type === 'bass') {
+        dsp.eqLowDb += num('boost', 0);
+      } else if (fx.type === 'treble') {
+        dsp.eqHighDb += num('boost', 0);
       } else if (fx.type === 'lowpass_filter') {
         dsp.lowpassHz = Math.max(100, Math.min(20000, num('cutoff', 1200)));
       } else if (fx.type === 'highpass_filter') {
@@ -405,9 +472,13 @@ function computeActiveLayers(
 
     const localTime = Math.max(0, Math.min(clipDur, time - clip.timelineStart));
     const env = evaluateClipVisualEnvelope(clip, localTime, clipDur, globalFxMuted);
-    const fx = evaluateVisualEffects(clip, localTime, globalFxMuted);
+    const rawFx = evaluateVisualEffects(clip, localTime, globalFxMuted);
+    const fx =
+      env.clipPath || env.slideX
+        ? { ...rawFx, clipPath: env.clipPath ?? rawFx.clipPath, posX: rawFx.posX + (env.slideX ?? 0) }
+        : rawFx;
 
-    if (clip.kind === 'text' && clip.titleStyle?.text.trim()) {
+    if (clip.kind === 'text' && (clip.titleStyle?.text.trim() || clip.shapeStyle)) {
       activeTitles.push({ clip, opacity: env.opacity, fx });
     } else if (clip.kind === 'video' && clip.mediaJobId) {
       const fv = getClipFixedVideo(clip);

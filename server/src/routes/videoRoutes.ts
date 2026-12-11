@@ -27,6 +27,9 @@ import type {
   WhisperModelId,
 } from '../types.js';
 import { safeRemoveDir, safeUnlink } from '../utils/fileCleanup.js';
+import { streamMediaWithRanges } from '../utils/mediaStream.js';
+import { buildExportContext } from './exportRoutes.js';
+import { exportManager } from '../services/exportManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -152,89 +155,6 @@ const uploadSubtitle = multer({
     }
   },
 });
-
-function inferMediaContentType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case '.webm':
-      return 'video/webm';
-    case '.mov':
-      return 'video/quicktime';
-    case '.gif':
-      return 'image/gif';
-    case '.webp':
-      return 'image/webp';
-    case '.mp3':
-      return 'audio/mpeg';
-    case '.wav':
-      return 'audio/wav';
-    case '.m4a':
-    case '.aac':
-      return 'audio/mp4';
-    case '.ogg':
-    case '.opus':
-      return 'audio/ogg';
-    case '.flac':
-      return 'audio/flac';
-    default:
-      return 'video/mp4';
-  }
-}
-
-async function streamMediaWithRanges(
-  filePath: string,
-  req: Request,
-  res: Response
-): Promise<void> {
-  const stat = await fsp.stat(filePath);
-  const fileSize = stat.size;
-  const contentType = inferMediaContentType(filePath);
-
-  const range = req.headers.range;
-  if (range) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (!match) {
-      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-      return;
-    }
-
-    const start = match[1] ? Number(match[1]) : 0;
-    const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
-
-    if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= fileSize) {
-      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-      return;
-    }
-
-    const chunkSize = end - start + 1;
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': chunkSize,
-      'Content-Type': contentType,
-    });
-
-    const stream = fs.createReadStream(filePath, { start, end });
-    res.on('close', () => stream.destroy());
-    stream.on('error', () => {
-      if (!res.headersSent) res.status(500).end();
-    });
-    stream.pipe(res);
-  } else {
-    res.writeHead(200, {
-      'Content-Length': fileSize,
-      'Accept-Ranges': 'bytes',
-      'Content-Type': contentType,
-    });
-
-    const stream = fs.createReadStream(filePath);
-    res.on('close', () => stream.destroy());
-    stream.on('error', () => {
-      if (!res.headersSent) res.status(500).end();
-    });
-    stream.pipe(res);
-  }
-}
 
 export const videoRouter = express.Router();
 
@@ -746,6 +666,9 @@ videoRouter.get('/jobs/batch-download', async (req: Request, res: Response, next
   }
 });
 
+/**
+ * Legacy endpoint kept for older clients: now enqueues into the export queue.
+ */
 videoRouter.post('/sequence/convert', (req: Request, res: Response) => {
   const payload = req.body as SequenceExportPayload;
   if (!payload || !payload.primaryJobId || !Array.isArray(payload.clips)) {
@@ -753,15 +676,20 @@ videoRouter.post('/sequence/convert', (req: Request, res: Response) => {
     return;
   }
 
-  const primaryJob = jobManager.getJob(payload.primaryJobId);
-  if (!primaryJob) {
+  const context = buildExportContext(payload);
+  if (!context) {
     res.status(404).json({ error: 'Primary sequence media tidak ditemukan.' });
     return;
   }
 
   try {
-    const { position, plan } = jobManager.enqueueSequenceConversion(primaryJob, payload);
-    res.status(202).json({ jobId: primaryJob.jobId, plan, queuePosition: position });
+    const exportInfo = exportManager.create(payload, context);
+    res.status(202).json({
+      jobId: payload.primaryJobId,
+      exportId: exportInfo.exportId,
+      export: exportInfo,
+      queuePosition: exportInfo.queuePosition,
+    });
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Gagal memulai render sequence.',
@@ -934,6 +862,16 @@ videoRouter.post('/jobs/:jobId/cancel', (req: Request, res: Response) => {
 });
 
 videoRouter.delete('/jobs/:jobId', async (req: Request, res: Response) => {
-  const deleted = await jobManager.deleteJob(String(req.params.jobId));
+  const jobId = String(req.params.jobId);
+  if (exportManager.isMediaInUse(jobId)) {
+    // Keep the source on disk until queued/rendering exports that use it are done;
+    // the TTL cleanup loop removes it afterwards.
+    res.status(409).json({
+      deleted: false,
+      error: 'Media masih dipakai oleh ekspor yang sedang berjalan atau mengantre.',
+    });
+    return;
+  }
+  const deleted = await jobManager.deleteJob(jobId);
   res.json({ deleted });
 });

@@ -21,24 +21,38 @@ import {
   useState,
 } from 'react';
 import type { AudioMeterLevels } from '../../hooks/useAudioMeter';
+import {
+  EFFECT_DRAG_MIME,
+  transitionDefaultDuration,
+  transitionEdgeAtDrop,
+  transitionName,
+} from '../../lib/effectsBrowser';
+import { createBuiltInPresetInstance, getEffectCatalogEntry } from '../../lib/effectsCatalog';
 import { formatTimecode } from '../../lib/formatters';
+import { isAudioTransition } from '../../lib/transitionMath';
+import { PREMIERE_TOOL_INFO } from '../../lib/premiereTools';
 import { computeKeptSegmentsExcluding } from '../../state/editorStore';
 import {
   getClipDuration,
   getClipEnd,
   getSequenceDuration,
   opAddAppliedEffect,
+  opAddShapeClip,
   opAddTitleClip,
   opApplyTransition,
   opDeleteClips,
   opDeleteKeyframe,
+  opDuplicateClips,
+  opInsertClips,
   opMoveClips,
+  opOverwriteClips,
   opRateStretch,
   opRazorSplit,
   opRippleDeleteGap,
   opRippleTrim,
   opRollingEdit,
   opSelectTrackDirection,
+  opSetAllTrackHeights,
   opSlideClip,
   opSlipClip,
   opStandardTrim,
@@ -47,6 +61,7 @@ import {
 } from '../../state/sequenceStore';
 import {
   CLIP_LABEL_COLORS,
+  type AppliedEffectInstance,
   type AppliedEffectType,
   type ClipLabelColor,
   type PremiereToolId,
@@ -69,6 +84,17 @@ import {
 import { MarkerModal } from './MarkerModal';
 import { PremiereToolsPanel } from './PremiereToolsPanel';
 import { SpeedDurationModal } from './SpeedDurationModal';
+import { TimecodeField } from './TimecodeField';
+import { TrackContextMenu } from './TrackContextMenu';
+import {
+  TimelineDisplayMenu,
+  loadTimelineDisplaySettings,
+  saveTimelineDisplaySettings,
+  type TimelineDisplaySettings,
+} from './TimelineDisplayMenu';
+
+/** Built-in tracks other features rely on (title tool → V3, base layer → V1 …); they can't be deleted. */
+const BUILT_IN_TRACK_IDS = new Set(['C1', 'V1', 'V2', 'V3', 'A1', 'A2']);
 
 const MIN_PPS = 6;
 const MAX_PPS = 240;
@@ -93,6 +119,10 @@ interface PremiereTimelineProps {
   disabled?: boolean;
   zoomFitSignal?: number;
   zoomDeltaSignal?: { seq: number; factor: number };
+  /** Ctrl+R from the app: open Speed/Duration for this clip. */
+  speedDurationSignal?: { seq: number; clipId: string } | null;
+  /** Short hint from an app-level command (e.g. Lift without In/Out), shown as a timeline toast. */
+  noticeSignal?: { seq: number; text: string } | null;
   onFocus: () => void;
   onSeek: (seconds: number) => void;
   onSelectClips: (ids: string[]) => void;
@@ -103,7 +133,7 @@ interface PremiereTimelineProps {
   onPasteAtPlayhead: () => void;
   onOpenPasteAttributes?: () => void;
   onAddMarkerAtPlayhead: () => void;
-  onDropBinMedia: (jobId: string, trackId: string, time: number) => void;
+  onDropBinMedia: (jobId: string, trackId: string, time: number, mode: 'overwrite' | 'insert') => void;
   onToggleSilenceDrawer: () => void;
   onRedetectSilences: (noiseDb: number, minDurationSec: number) => Promise<void>;
   onSelectCaptionCue: (cue: SubtitleCue) => void;
@@ -123,6 +153,13 @@ type DragSession =
       startClientY: number;
       anchorStartTime: number;
       anchorDuration: number;
+      /** Drop behaviour, Premiere-style: plain drag = overwrite, Ctrl = insert, Alt = duplicate. */
+      mode: 'overwrite' | 'insert' | 'duplicate';
+      /** original id → copy id for Alt+drag duplicates (stable for the whole drag). */
+      dupIdMap: Map<string, string>;
+      moved: boolean;
+      /** Last previewed sequence — the drop commits exactly what the user saw. */
+      preview: SequenceState | null;
     }
   | {
       kind: 'track_shift';
@@ -207,21 +244,6 @@ const MARKER_HEX: Record<SequenceMarker['color'], string> = {
   blue: '#3b82f6',
 };
 
-const TOOL_HINTS: Record<PremiereToolId, string> = {
-  select: 'Selection (V): Drag clips, trim edges, or drag box to multi-select',
-  track_forward: 'Track Select Forward (A): Click clip to select & shift all downstream clips',
-  track_backward: 'Track Select Backward (Shift+A): Click clip to select & shift upstream clips',
-  ripple: 'Ripple Edit (B): Drag yellow clip edge to trim & close/push downstream gaps',
-  rolling: 'Rolling Edit (N): Drag red cut boundary between two adjacent clips',
-  rate_stretch: 'Rate Stretch (R): Drag clip edge to change speed (25%–400%)',
-  razor: 'Razor (C): Click clip to split (hold Shift to cut all unlocked tracks)',
-  slip: 'Slip (Y): Drag clip body to slide In/Out media window in place',
-  slide: 'Slide (U): Drag middle clip to slide while adjusting neighbor edges',
-  pen: 'Pen (P): Click line to add Volume/Opacity keyframe, drag diamond, Alt+Click to delete',
-  hand: 'Hand (H): Drag anywhere on timeline to pan viewport',
-  zoom: 'Zoom (Z): Click to zoom in, Alt+Click to zoom out, drag box to zoom range',
-  type: 'Type (T): Click timeline lane to insert movable Title Graphic on V3',
-};
 
 function dbToNormY(db: number): number {
   // +12 dB at top (0.08), -48 dB at bottom (0.94)
@@ -260,6 +282,8 @@ export function PremiereTimeline({
   disabled = false,
   zoomFitSignal = 0,
   zoomDeltaSignal,
+  speedDurationSignal,
+  noticeSignal,
   onFocus,
   onSeek,
   onSelectClips,
@@ -311,6 +335,36 @@ export function PremiereTimeline({
   const [editingMarker, setEditingMarker] = useState<SequenceMarker | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Timeline Display Settings (wrench menu), remembered between sessions
+  const [display, setDisplayState] = useState<TimelineDisplaySettings>(loadTimelineDisplaySettings);
+  const setDisplay = useCallback((next: TimelineDisplaySettings) => {
+    setDisplayState(next);
+    saveTimelineDisplaySettings(next);
+  }, []);
+
+  // Track header right-click menu & inline rename
+  const [trackMenu, setTrackMenu] = useState<{ trackId: string; x: number; y: number } | null>(null);
+  // Live feedback while an effect / transition from the Effects panel is dragged over a clip
+  const [fxDropHint, setFxDropHint] = useState<{
+    clipId: string;
+    /** Transition edge that a drop here would get (null for effects). */
+    edge: 'in' | 'out' | 'both' | null;
+    category: 'video' | 'audio' | null;
+    /** Dropping on one of several selected clips applies to all of them. */
+    multi: boolean;
+    invalid: boolean;
+  } | null>(null);
+  useEffect(() => {
+    const clear = () => setFxDropHint(null);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+    };
+  }, []);
+  const [renamingTrackId, setRenamingTrackId] = useState<string | null>(null);
+
   // Smart silence remover controls
   const [noiseDb, setNoiseDb] = useState(-35);
   const [minSilenceSec, setMinSilenceSec] = useState(0.6);
@@ -335,6 +389,7 @@ export function PremiereTimeline({
   );
   const timelineWidthPx = Math.max(viewportWidth, Math.ceil(canvasDuration * pps));
   const useHours = sequenceDuration >= 3600;
+  const sequenceFps = sequence.settings.effects.fps ?? primaryMeta?.fps ?? 30;
 
   // Measure timeline viewport width
   useEffect(() => {
@@ -384,6 +439,14 @@ export function PremiereTimeline({
     setNotice(msg);
     setTimeout(() => setNotice((prev) => (prev === msg ? null : prev)), 3200);
   }, []);
+
+  useEffect(() => {
+    if (speedDurationSignal) setSpeedModalClipId(speedDurationSignal.clipId);
+  }, [speedDurationSignal]);
+
+  useEffect(() => {
+    if (noticeSignal) showToast(noticeSignal.text);
+  }, [noticeSignal, showToast]);
 
   // Compute track vertical offsets relative to lanes container (below sticky ruler)
   const trackLayout = useMemo(() => {
@@ -618,13 +681,24 @@ export function PremiereTimeline({
           }
         }
 
-        const nextSeq = opMoveClips(d.baseSeq, d.clipIds, effectiveDelta, trackOverrides);
+        if (!d.moved && Math.abs(e.clientX - d.startClientX) < 3 && Math.abs(e.clientY - d.startClientY) < 3) {
+          return;
+        }
+        d.moved = true;
+        d.mode = e.altKey ? 'duplicate' : e.ctrlKey || e.metaKey ? 'insert' : 'overwrite';
+        const nextSeq =
+          d.mode === 'duplicate'
+            ? opDuplicateClips(d.baseSeq, d.clipIds, effectiveDelta, d.dupIdMap, trackOverrides)
+            : opMoveClips(d.baseSeq, d.clipIds, effectiveDelta, trackOverrides);
+        d.preview = nextSeq;
         onReplaceSilent(() => nextSeq);
         const sign = effectiveDelta >= 0 ? '+' : '';
+        const modeLabel =
+          d.mode === 'duplicate' ? 'Duplicate (Alt)' : d.mode === 'insert' ? 'Insert (Ctrl)' : 'Overwrite';
         setHud({
           x: e.clientX,
           y: e.clientY,
-          text: `${sign}${effectiveDelta.toFixed(2)}s${trackOverrides ? ` · ${hoverTrack?.name}` : ''}`,
+          text: `${modeLabel} · ${sign}${effectiveDelta.toFixed(2)}s${trackOverrides ? ` · ${hoverTrack?.name}` : ''}`,
         });
         return;
       }
@@ -803,9 +877,33 @@ export function PremiereTimeline({
         return;
       }
 
+      if (d.kind === 'move') {
+        const finalState = d.preview;
+        if (!d.moved || !finalState || finalState === d.baseSeq) return;
+        const placedIds =
+          d.mode === 'duplicate'
+            ? d.clipIds.map((id) => d.dupIdMap.get(id)).filter((id): id is string => Boolean(id))
+            : d.clipIds;
+        const resolved =
+          d.mode === 'insert'
+            ? opInsertClips(finalState, placedIds)
+            : opOverwriteClips(finalState, placedIds);
+        onReplaceSilent(() => d.baseSeq);
+        onCommitSequence(() => resolved);
+        if (d.mode === 'duplicate' && placedIds.length > 0) onSelectClips(placedIds);
+        return;
+      }
+
+      if (d.kind === 'track_shift') {
+        const finalState = latestSeqRef.current;
+        if (finalState !== d.baseSeq) {
+          onReplaceSilent(() => d.baseSeq);
+          onCommitSequence(() => opOverwriteClips(finalState, d.clipIds));
+        }
+        return;
+      }
+
       if (
-        d.kind === 'move' ||
-        d.kind === 'track_shift' ||
         d.kind === 'trim' ||
         d.kind === 'rolling' ||
         d.kind === 'slip' ||
@@ -875,9 +973,11 @@ export function PremiereTimeline({
 
   const handleAddTrack = (kind: 'video' | 'audio') => {
     onCommitSequence((prev) => {
-      const existing = prev.tracks.filter((t) => t.kind === kind);
-      const nextNum = existing.length + 1;
-      const id = `${kind === 'video' ? 'V' : 'A'}${nextNum}`;
+      const prefix = kind === 'video' ? 'V' : 'A';
+      const used = new Set(prev.tracks.map((t) => t.id));
+      let nextNum = prev.tracks.filter((t) => t.kind === kind).length + 1;
+      while (used.has(`${prefix}${nextNum}`)) nextNum += 1;
+      const id = `${prefix}${nextNum}`;
       const newTrack: TrackState = {
         id,
         name: id,
@@ -899,6 +999,21 @@ export function PremiereTimeline({
       }
       return { ...prev, tracks: [...prev.tracks, newTrack] };
     });
+  };
+
+  const handleDeleteTrack = (trackId: string) => {
+    if (BUILT_IN_TRACK_IDS.has(trackId)) return;
+    const track = sequence.tracks.find((t) => t.id === trackId);
+    const removed = sequence.clips.filter((c) => c.trackId === trackId).length;
+    onCommitSequence((prev) => ({
+      ...prev,
+      tracks: prev.tracks.filter((t) => t.id !== trackId),
+      clips: prev.clips.filter((c) => c.trackId !== trackId),
+    }));
+    onSelectClips(selectedClipIds.filter((id) => sequence.clips.find((c) => c.id === id)?.trackId !== trackId));
+    showToast(
+      `Deleted track ${track?.name ?? trackId}${removed ? ` and ${removed} clip${removed === 1 ? '' : 's'}` : ''} — Ctrl+Z to undo`
+    );
   };
 
   // Smart Silence Remover applied to V1 (+ linked A1)
@@ -1005,6 +1120,14 @@ export function PremiereTimeline({
     return { start, end };
   };
 
+  const addShapeAt = (shape: 'rectangle' | 'ellipse', time: number, trackId: string) => {
+    const createdId = `shape-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+    onCommitSequence((prev) => opAddShapeClip(prev, time, shape, { trackId, id: createdId }).state);
+    onSelectClips([createdId]);
+    onSeek(Number((time + 0.3).toFixed(2)));
+    showToast(`${shape === 'ellipse' ? 'Ellipse' : 'Rectangle'} added on ${trackId} — style it in Effect Controls › Shape`);
+  };
+
   // Handle clicking on empty track lane
   const handleLanePointerDown = (e: React.PointerEvent, track: TrackState) => {
     if (e.button !== 0 || disabled) return;
@@ -1060,6 +1183,19 @@ export function PremiereTimeline({
         }
       };
       window.addEventListener('pointerup', onQuickUp);
+      return;
+    }
+
+    if (activeTool === 'rectangle' || activeTool === 'ellipse') {
+      if (track.kind !== 'video') {
+        showToast('Shapes go on a video track — click a V track, or drag in the Program Monitor.');
+        return;
+      }
+      if (track.locked) {
+        showToast(`Track ${track.name} is locked.`);
+        return;
+      }
+      addShapeAt(activeTool, snapTime(clickTime).time, track.id);
       return;
     }
 
@@ -1250,6 +1386,10 @@ export function PremiereTimeline({
         startClientY: e.clientY,
         anchorStartTime: clip.timelineStart,
         anchorDuration: getClipDuration(clip),
+        mode: e.altKey ? 'duplicate' : e.ctrlKey || e.metaKey ? 'insert' : 'overwrite',
+        dupIdMap: new Map(),
+        moved: false,
+        preview: null,
       };
     }
   };
@@ -1318,6 +1458,8 @@ export function PremiereTimeline({
       ? 'cursor-zoom-in'
       : activeTool === 'type'
       ? 'cursor-text'
+      : activeTool === 'rectangle' || activeTool === 'ellipse'
+      ? 'cursor-crosshair'
       : 'cursor-default';
 
   // Bottom Premiere Pro Zoom Scrollbar metrics
@@ -1411,6 +1553,13 @@ export function PremiereTimeline({
               <span className="hidden xl:inline">Marker</span>
             </button>
 
+            {/* Timeline Display Settings (wrench) */}
+            <TimelineDisplayMenu
+              settings={display}
+              onChange={setDisplay}
+              onTrackHeights={(mode) => onCommitSequence((prev) => opSetAllTrackHeights(prev, mode))}
+            />
+
             {/* Split All / Selected at Playhead */}
             <button
               type="button"
@@ -1418,7 +1567,7 @@ export function PremiereTimeline({
               onClick={() =>
                 onCommitSequence((prev) => opRazorSplit(prev, currentTime, { allTracks: true }))
               }
-              title="Add Edit — Cut All Unlocked Clips at Playhead (Ctrl+K)"
+              title="Add Edit to All Tracks at the playhead (Ctrl+Shift+K) · Ctrl+K cuts only the targeted tracks"
               className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[10px] text-[#cccccc] hover:bg-[#333333] hover:text-white disabled:opacity-35"
             >
               <Scissors className="h-3 w-3" />
@@ -1463,14 +1612,15 @@ export function PremiereTimeline({
             )}
           </div>
 
-          {/* Right side: Active tool hint & live Playhead timecode */}
+          {/* Right side: playhead timecode — click it to type a time */}
           <div className="flex shrink-0 items-center gap-2">
-            <span className="hidden truncate text-[10px] text-[#8c8c8c] 2xl:inline">
-              {TOOL_HINTS[activeTool]}
-            </span>
-            <span className="font-mono text-[11px] font-semibold text-[#4EA1FF]">
-              {formatTimecode(currentTime, useHours)}
-            </span>
+            <TimecodeField
+              time={currentTime}
+              fps={sequenceFps}
+              useHours={useHours}
+              onCommit={(t) => onSeek(Number(t.toFixed(3)))}
+              className="text-[11px]"
+            />
           </div>
         </div>
 
@@ -1620,22 +1770,51 @@ export function PremiereTimeline({
                     )}
                     <div
                       style={{ top, height }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setTrackMenu({ trackId: track.id, x: e.clientX, y: e.clientY });
+                      }}
                       className="absolute right-0 left-0 flex items-center justify-between border-b border-[#2a2a2a] bg-[#202020] px-1.5 text-[10px]"
                     >
                       <div className="flex items-center gap-1">
                         {/* Track Target Badge (Premiere Blue) */}
-                        <button
-                          type="button"
-                          onClick={() => updateTrack(track.id, { targeted: !track.targeted })}
-                          title={`Toggle Track Targeting (${track.name})`}
-                          className={`flex h-5 w-7 items-center justify-center rounded-[2px] font-mono text-[10px] font-semibold transition ${
-                            track.targeted
-                              ? 'bg-[#2680EB] text-white'
-                              : 'bg-[#2c2c2c] text-[#8c8c8c] hover:text-white'
-                          }`}
-                        >
-                          {track.name}
-                        </button>
+                        {renamingTrackId === track.id ? (
+                          <input
+                            autoFocus
+                            defaultValue={track.name}
+                            maxLength={24}
+                            aria-label={`Rename track ${track.id}`}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.key === 'Enter') e.currentTarget.blur();
+                              if (e.key === 'Escape') {
+                                e.currentTarget.value = track.name;
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            onBlur={(e) => {
+                              const name = e.currentTarget.value.trim().slice(0, 24) || track.id;
+                              setRenamingTrackId(null);
+                              if (name !== track.name) updateTrack(track.id, { name });
+                            }}
+                            className="h-5 w-[62px] rounded-[2px] border border-[#2680EB] bg-[#161616] px-1 font-mono text-[10px] text-white outline-none"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => updateTrack(track.id, { targeted: !track.targeted })}
+                            onDoubleClick={() => setRenamingTrackId(track.id)}
+                            title={`${track.name}: click to target (Ctrl+K, Q/W, ↑/↓, D act on targeted tracks) · double-click or right-click to rename`}
+                            className={`flex h-5 max-w-[62px] min-w-7 items-center justify-center rounded-[2px] px-1 font-mono text-[10px] font-semibold transition ${
+                              track.targeted
+                                ? 'bg-[#2680EB] text-white'
+                                : 'bg-[#2c2c2c] text-[#8c8c8c] hover:text-white'
+                            }`}
+                          >
+                            <span className="truncate">{track.name}</span>
+                          </button>
+                        )}
 
                         {/* Track Lock */}
                         <button
@@ -1952,7 +2131,7 @@ export function PremiereTimeline({
                           e.stopPropagation();
                           const t = snapTime(clientXToTime(e.clientX)).time;
                           setBinDropGhost(null);
-                          onDropBinMedia(jobId, track.id, t);
+                          onDropBinMedia(jobId, track.id, t, e.ctrlKey || e.metaKey ? 'insert' : 'overwrite');
                         }}
                         className={`absolute right-0 left-0 border-b border-[#242424] ${
                           track.kind === 'captions'
@@ -2055,9 +2234,10 @@ export function PremiereTimeline({
 
                           const showKeyframes =
                             activeTool === 'pen' ||
-                            (clip.kind === 'audio'
-                              ? clip.volumeKeyframes.length > 0
-                              : clip.opacityKeyframes.length > 0);
+                            (display.showKeyframes &&
+                              (clip.kind === 'audio'
+                                ? clip.volumeKeyframes.length > 0
+                                : clip.opacityKeyframes.length > 0));
 
                           return (
                             <div
@@ -2070,38 +2250,98 @@ export function PremiereTimeline({
                               }}
                               onPointerDown={(e) => handleClipPointerDown(e, clip, track, top)}
                               onDragOver={(e) => {
-                                if (
-                                  e.dataTransfer.types.includes('application/x-mp4studio-effect') ||
-                                  e.dataTransfer.types.includes('application/x-mp4studio-transition')
-                                ) {
+                                const types = e.dataTransfer.types;
+                                const isFx = types.includes(EFFECT_DRAG_MIME.effect);
+                                const isTr = types.includes(EFFECT_DRAG_MIME.transition);
+                                if (!isFx && !isTr) return;
+                                e.stopPropagation();
+                                const category = types.includes(EFFECT_DRAG_MIME.categoryAudio)
+                                  ? 'audio'
+                                  : types.includes(EFFECT_DRAG_MIME.categoryVideo)
+                                  ? 'video'
+                                  : null;
+                                const fits = !category || (category === 'audio') === (clip.kind === 'audio');
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const edge =
+                                  isTr && fits
+                                    ? transitionEdgeAtDrop((e.clientX - rect.left) / Math.max(1, rect.width))
+                                    : null;
+                                const multi = isSelected && selectedClipIds.length > 1;
+                                if (fits) {
                                   e.preventDefault();
-                                  e.stopPropagation();
                                   e.dataTransfer.dropEffect = 'copy';
+                                } else {
+                                  e.dataTransfer.dropEffect = 'none';
                                 }
+                                setFxDropHint((prev) =>
+                                  prev &&
+                                  prev.clipId === clip.id &&
+                                  prev.edge === edge &&
+                                  prev.invalid === !fits &&
+                                  prev.multi === multi
+                                    ? prev
+                                    : { clipId: clip.id, edge, category, multi, invalid: !fits }
+                                );
+                              }}
+                              onDragLeave={(e) => {
+                                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                                setFxDropHint((prev) => (prev?.clipId === clip.id ? null : prev));
                               }}
                               onDrop={(e) => {
-                                const fxType = e.dataTransfer.getData(
-                                  'application/x-mp4studio-effect'
-                                ) as AppliedEffectType;
-                                const trType = e.dataTransfer.getData(
-                                  'application/x-mp4studio-transition'
-                                ) as TransitionType;
+                                setFxDropHint(null);
+                                const fxType = e.dataTransfer.getData(EFFECT_DRAG_MIME.effect) as AppliedEffectType;
+                                const trType = e.dataTransfer.getData(EFFECT_DRAG_MIME.transition) as TransitionType;
+                                if (!fxType && !trType) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                // Premiere: dropping onto one of several selected clips applies to all of them
+                                const targets =
+                                  isSelected && selectedClipIds.length > 1 ? selectedClipIds : [clip.id];
+                                const seqNow = latestSeqRef.current;
+                                const fitting = (wantsAudio: boolean) =>
+                                  targets.filter((id) => {
+                                    const c = seqNow.clips.find((x) => x.id === id);
+                                    return Boolean(c) && (c!.kind === 'audio') === wantsAudio;
+                                  });
+                                const onWhat = (n: number) => (n > 1 ? `${n} clips` : clip.name);
                                 if (fxType) {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  onCommitSequence((prev) =>
-                                    opAddAppliedEffect(prev, clip.id, fxType)
-                                  );
-                                  onSelectClips([clip.id]);
-                                  showToast(`Applied ${fxType.replace(/_/g, ' ')} to ${clip.name}`);
-                                } else if (trType) {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  onCommitSequence((prev) =>
-                                    opApplyTransition(prev, [clip.id], 'both', trType, 0.5)
-                                  );
-                                  onSelectClips([clip.id]);
-                                  showToast(`Applied ${trType.replace(/_/g, ' ')} to ${clip.name}`);
+                                  const entry = getEffectCatalogEntry(fxType);
+                                  let effect: AppliedEffectType | AppliedEffectInstance = fxType;
+                                  const builtIn = e.dataTransfer.getData(EFFECT_DRAG_MIME.builtInPreset);
+                                  if (builtIn) {
+                                    const [kind, key = ''] = builtIn.split(':');
+                                    effect = createBuiltInPresetInstance(kind === 'eq' ? 'eq' : 'look', key) ?? fxType;
+                                  }
+                                  const ids = fitting(entry.category === 'audio');
+                                  if (ids.length === 0) {
+                                    showToast(
+                                      entry.category === 'audio'
+                                        ? `${entry.name} is an audio effect — drop it on an audio clip`
+                                        : `${entry.name} is a video effect — drop it on a video or title clip`
+                                    );
+                                    return;
+                                  }
+                                  onCommitSequence((prev) => ids.reduce((acc, id) => opAddAppliedEffect(acc, id, effect), prev));
+                                  if (targets.length === 1) onSelectClips([clip.id]);
+                                  showToast(`Applied ${entry.name} to ${onWhat(ids.length)}`);
+                                } else {
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  const edge = transitionEdgeAtDrop((e.clientX - rect.left) / Math.max(1, rect.width));
+                                  const durRaw = Number(e.dataTransfer.getData(EFFECT_DRAG_MIME.transitionDuration));
+                                  const duration = durRaw > 0 ? durRaw : transitionDefaultDuration(trType);
+                                  const ids = fitting(isAudioTransition(trType));
+                                  if (ids.length === 0) {
+                                    showToast(
+                                      isAudioTransition(trType)
+                                        ? `${transitionName(trType)} is an audio transition — drop it on an audio clip`
+                                        : `${transitionName(trType)} is a video transition — drop it on a video or title clip`
+                                    );
+                                    return;
+                                  }
+                                  onCommitSequence((prev) => opApplyTransition(prev, ids, edge, trType, duration));
+                                  if (targets.length === 1) onSelectClips([clip.id]);
+                                  const where = edge === 'both' ? 'both ends of' : edge === 'in' ? 'the start of' : 'the end of';
+                                  showToast(`${transitionName(trType)} added to ${where} ${onWhat(ids.length)}`);
                                 }
                               }}
                               onContextMenu={(e) => {
@@ -2124,7 +2364,7 @@ export function PremiereTimeline({
                               } ${isVisuallyDimmed ? 'opacity-40 grayscale-[45%]' : ''}`}
                             >
                               {/* Media Filmstrip / Waveform Backdrop */}
-                              {clip.kind === 'video' && clipAnalysis?.filmstripUrl && (
+                              {clip.kind === 'video' && display.showThumbnails && clipAnalysis?.filmstripUrl && (
                                 <img
                                   src={clipAnalysis.filmstripUrl}
                                   alt=""
@@ -2132,7 +2372,7 @@ export function PremiereTimeline({
                                   className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-45 mix-blend-luminosity"
                                 />
                               )}
-                              {clip.kind === 'audio' && clipAnalysis?.waveformUrl && (
+                              {clip.kind === 'audio' && display.showWaveforms && clipAnalysis?.waveformUrl && (
                                 <img
                                   src={clipAnalysis.waveformUrl}
                                   alt=""
@@ -2154,7 +2394,7 @@ export function PremiereTimeline({
                                     : clip.name}
                                 </span>
                                 <span className="flex shrink-0 items-center gap-1 font-mono text-[8px] text-white/75">
-                                  {(clip.appliedEffects?.length ?? 0) > 0 && (
+                                  {display.showClipBadges && (clip.appliedEffects?.length ?? 0) > 0 && (
                                     <span
                                       title={`${clip.appliedEffects!.length} Applied Effect(s)`}
                                       className="rounded-[2px] bg-[#9b59b6]/80 px-1 font-serif text-[8px] font-bold italic text-white"
@@ -2162,7 +2402,7 @@ export function PremiereTimeline({
                                       fx
                                     </span>
                                   )}
-                                  {Math.abs(clip.speed - 1) > 0.01 && (
+                                  {display.showClipBadges && Math.abs(clip.speed - 1) > 0.01 && (
                                     <span className="rounded-[2px] bg-black/45 px-1 text-amber-300">
                                       {Math.round(clip.speed * 100)}%
                                     </span>
@@ -2181,7 +2421,7 @@ export function PremiereTimeline({
                                   style={{
                                     width: Math.min(widthPx / 2, Math.max(10, clip.transitionIn.duration * pps)),
                                   }}
-                                  title={`Transition In: ${clip.transitionIn.type.replace(/_/g, ' ')} (${clip.transitionIn.duration}s)`}
+                                  title={`Transition In: ${transitionName(clip.transitionIn.type)} (${clip.transitionIn.duration}s)`}
                                   className="pointer-events-none absolute top-[14px] bottom-0 left-0 z-10 bg-white/25"
                                   // Diagonal wedge visually matching Premiere transition
                                   data-transition-in={clip.transitionIn.type}
@@ -2190,6 +2430,11 @@ export function PremiereTimeline({
                                     <polygon points="0,100 100,0 0,0" fill="rgba(255,255,255,0.28)" />
                                     <line x1="0" y1="100" x2="100" y2="0" stroke="#ffffff" strokeWidth="2" />
                                   </svg>
+                                  {Math.min(widthPx / 2, clip.transitionIn.duration * pps) >= 52 && (
+                                    <span className="absolute bottom-0.5 left-0.5 max-w-[calc(100%-4px)] truncate rounded-[2px] bg-black/55 px-1 text-[8px] leading-[12px] text-white/90">
+                                      {transitionName(clip.transitionIn.type)}
+                                    </span>
+                                  )}
                                 </div>
                               )}
                               {clip.transitionOut.type !== 'none' && clip.transitionOut.duration > 0 && (
@@ -2197,15 +2442,48 @@ export function PremiereTimeline({
                                   style={{
                                     width: Math.min(widthPx / 2, Math.max(10, clip.transitionOut.duration * pps)),
                                   }}
-                                  title={`Transition Out: ${clip.transitionOut.type.replace(/_/g, ' ')} (${clip.transitionOut.duration}s)`}
+                                  title={`Transition Out: ${transitionName(clip.transitionOut.type)} (${clip.transitionOut.duration}s)`}
                                   className="pointer-events-none absolute top-[14px] right-0 bottom-0 z-10"
                                 >
                                   <svg className="h-full w-full" preserveAspectRatio="none" viewBox="0 0 100 100">
                                     <polygon points="0,0 100,0 100,100" fill="rgba(255,255,255,0.28)" />
                                     <line x1="0" y1="0" x2="100" y2="100" stroke="#ffffff" strokeWidth="2" />
                                   </svg>
+                                  {Math.min(widthPx / 2, clip.transitionOut.duration * pps) >= 52 && (
+                                    <span className="absolute right-0.5 bottom-0.5 max-w-[calc(100%-4px)] truncate rounded-[2px] bg-black/55 px-1 text-[8px] leading-[12px] text-white/90">
+                                      {transitionName(clip.transitionOut.type)}
+                                    </span>
+                                  )}
                                 </div>
                               )}
+
+                              {/* Effects panel drag feedback: where the transition goes / which clips get the effect */}
+                              {fxDropHint &&
+                                (fxDropHint.clipId === clip.id ||
+                                  (fxDropHint.multi &&
+                                    isSelected &&
+                                    !fxDropHint.invalid &&
+                                    (!fxDropHint.category || (fxDropHint.category === 'audio') === (clip.kind === 'audio')))) &&
+                                (fxDropHint.invalid ? (
+                                  <div className="pointer-events-none absolute inset-0 z-20 rounded-[2px] border-2 border-rose-500/80 bg-rose-500/10" />
+                                ) : fxDropHint.edge ? (
+                                  <>
+                                    {fxDropHint.edge !== 'out' && (
+                                      <div
+                                        className="pointer-events-none absolute top-0 bottom-0 left-0 z-20 w-[22%] max-w-[90px] min-w-[10px] border-l-2 border-violet-300"
+                                        style={{ background: 'linear-gradient(90deg, rgba(167,139,250,0.7), rgba(167,139,250,0))' }}
+                                      />
+                                    )}
+                                    {fxDropHint.edge !== 'in' && (
+                                      <div
+                                        className="pointer-events-none absolute top-0 right-0 bottom-0 z-20 w-[22%] max-w-[90px] min-w-[10px] border-r-2 border-violet-300"
+                                        style={{ background: 'linear-gradient(270deg, rgba(167,139,250,0.7), rgba(167,139,250,0))' }}
+                                      />
+                                    )}
+                                  </>
+                                ) : (
+                                  <div className="pointer-events-none absolute inset-0 z-20 rounded-[2px] border-2 border-[#4EA1FF] bg-[#4EA1FF]/15" />
+                                ))}
 
                               {/* Pen Tool Rubber-Band Keyframe Automation Overlay */}
                               {showKeyframes && (
@@ -2449,6 +2727,18 @@ export function PremiereTimeline({
               />
             </div>
           </div>
+
+          {/* Active tool hint, like Premiere's status line */}
+          <div
+            title={PREMIERE_TOOL_INFO[activeTool].hint}
+            className="hidden min-w-0 flex-[1.4] items-center gap-1.5 text-[10px] text-[#8f8f8f] md:flex"
+          >
+            <span className="shrink-0 rounded-[2px] bg-[#2a2a2a] px-1 font-medium text-[#d6d6d6]">
+              {PREMIERE_TOOL_INFO[activeTool].label}
+              {PREMIERE_TOOL_INFO[activeTool].shortcut ? ` (${PREMIERE_TOOL_INFO[activeTool].shortcut})` : ''}
+            </span>
+            <span className="truncate">{PREMIERE_TOOL_INFO[activeTool].hint}</span>
+          </div>
         </div>
       </div>
 
@@ -2475,6 +2765,23 @@ export function PremiereTimeline({
         </div>
       )}
 
+      {/* Track header right-click menu */}
+      <TrackContextMenu
+        track={trackMenu ? sequence.tracks.find((t) => t.id === trackMenu.trackId) ?? null : null}
+        x={trackMenu?.x ?? 0}
+        y={trackMenu?.y ?? 0}
+        clipCount={trackMenu ? sequence.clips.filter((c) => c.trackId === trackMenu.trackId).length : 0}
+        canDelete={!!trackMenu && !BUILT_IN_TRACK_IDS.has(trackMenu.trackId)}
+        onClose={() => setTrackMenu(null)}
+        onRename={() => trackMenu && setRenamingTrackId(trackMenu.trackId)}
+        onUpdate={(patch) => trackMenu && updateTrack(trackMenu.trackId, patch)}
+        onAddTrack={handleAddTrack}
+        onDelete={() => trackMenu && handleDeleteTrack(trackMenu.trackId)}
+        onSelectAllOnTrack={() =>
+          trackMenu && onSelectClips(sequence.clips.filter((c) => c.trackId === trackMenu.trackId).map((c) => c.id))
+        }
+      />
+
       {/* Right-Click Context Menu */}
       <ClipContextMenu
         target={contextTarget}
@@ -2489,24 +2796,24 @@ export function PremiereTimeline({
         onPasteAttributes={onOpenPasteAttributes}
         hasCopiedAttributes={hasCopiedAttributes}
         onDuplicate={() => {
-          onCopyClips(selectedClipIds);
-          const maxEnd = Math.max(
-            0,
-            ...sequence.clips
-              .filter((c) => selectedClipIds.includes(c.id))
-              .map((c) => getClipEnd(c))
+          // Copies (fresh effect & keyframe ids, links kept) land right after the selection.
+          const base = latestSeqRef.current;
+          const sel = new Set(selectedClipIds);
+          const groups = new Set(
+            base.clips.filter((c) => sel.has(c.id) && c.linkGroupId).map((c) => c.linkGroupId)
           );
-          onCommitSequence((prev) => {
-            const clones = prev.clips
-              .filter((c) => selectedClipIds.includes(c.id))
-              .map((c, idx) => ({
-                ...c,
-                id: `dup-${Date.now()}-${idx}`,
-                linkGroupId: null,
-                timelineStart: Number((maxEnd + 0.05).toFixed(3)),
-              }));
-            return { ...prev, clips: [...prev.clips, ...clones] };
-          });
+          const chosen = base.clips.filter(
+            (c) => sel.has(c.id) || (base.linkedSelection && c.linkGroupId !== null && groups.has(c.linkGroupId))
+          );
+          if (chosen.length === 0) return;
+          const minStart = Math.min(...chosen.map((c) => c.timelineStart));
+          const maxEnd = Math.max(...chosen.map((c) => getClipEnd(c)));
+          const idMap = new Map<string, string>();
+          const placed = opDuplicateClips(base, selectedClipIds, maxEnd - minStart, idMap);
+          const copyIds = [...idMap.entries()].filter(([k]) => !k.startsWith('link:')).map(([, v]) => v);
+          if (copyIds.length === 0) return;
+          onCommitSequence(() => opOverwriteClips(placed, copyIds));
+          onSelectClips(copyIds);
         }}
         onDelete={(ripple) => {
           onCommitSequence((prev) => opDeleteClips(prev, selectedClipIds, ripple));

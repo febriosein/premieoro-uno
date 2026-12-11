@@ -22,7 +22,8 @@ export async function safeUnlink(filePath: string | undefined | null): Promise<v
 export async function safeRemoveDir(dirPath: string | undefined | null): Promise<void> {
   if (!dirPath) return;
   try {
-    await fs.rm(dirPath, { recursive: true, force: true });
+    // Retries cover Windows EBUSY/EPERM while a just-killed FFmpeg releases its handles
+    await fs.rm(dirPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
   } catch (err) {
     console.warn(`[cleanup] Failed to remove dir ${dirPath}:`, err);
   }

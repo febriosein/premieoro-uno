@@ -33,14 +33,9 @@ import {
   generateSequenceComparisonSample,
   getExtensionForFormat,
   runMp4Conversion,
-  runSequenceConversion,
 } from './ffmpegService.js';
 import { conversionQueue } from './jobQueue.js';
-import {
-  calculateSequenceBitratePlan,
-  computeSequenceWindow,
-  type MediaSourceEntry,
-} from './sequenceCompiler.js';
+import { type MediaSourceEntry } from './sequenceCompiler.js';
 import { planAutoSplits, sliceSegmentsForWindow } from './splitPlanner.js';
 import {
   cuesToSrt,
@@ -91,6 +86,12 @@ const JOB_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours session retention
 class JobManager {
   private jobs = new Map<string, VideoJob>();
   private cleanupTimer: NodeJS.Timeout | null = null;
+  private inUseChecker: (jobId: string) => boolean = () => false;
+
+  /** Lets the export queue veto TTL cleanup of media it still needs. */
+  setInUseChecker(checker: (jobId: string) => boolean): void {
+    this.inUseChecker = checker;
+  }
 
   startCleanupLoop(): void {
     if (this.cleanupTimer) return;
@@ -98,7 +99,9 @@ class JobManager {
       const now = Date.now();
       for (const [jobId, job] of this.jobs.entries()) {
         const isBusy =
-          job.latestEvent.status === 'converting' || job.latestEvent.status === 'queued';
+          job.latestEvent.status === 'converting' ||
+          job.latestEvent.status === 'queued' ||
+          this.inUseChecker(jobId);
         if (!isBusy && now - job.lastTouchedAt > JOB_TTL_MS) {
           void this.deleteJob(jobId);
         }
@@ -567,318 +570,6 @@ class JobManager {
       outputWidth: result.outputWidth,
       outputHeight: result.outputHeight,
     };
-  }
-
-  /**
-   * Enqueues a multi-track Premiere Sequence export job (single or Auto Split + ZIP).
-   */
-  enqueueSequenceConversion(
-    primaryJob: VideoJob,
-    payload: SequenceExportPayload
-  ): { position: number; plan: ReturnType<typeof calculateSequenceBitratePlan> } {
-    if (
-      primaryJob.latestEvent.status === 'converting' ||
-      primaryJob.latestEvent.status === 'queued'
-    ) {
-      throw new Error('Export is already running or queued for this sequence.');
-    }
-
-    const plan = calculateSequenceBitratePlan(payload, primaryJob.metadata);
-    if (!plan.feasible) {
-      throw new Error(plan.errorReason ?? 'Sequence export settings are invalid.');
-    }
-
-    primaryJob.cancelled = false;
-    this.emitProgress(primaryJob, {
-      jobId: primaryJob.jobId,
-      status: 'queued',
-      pass: 0,
-      totalPasses: 0,
-      percent: 0,
-      speed: null,
-      etaSeconds: null,
-      message: 'Queued sequence export...',
-      format: payload.settings.output.format,
-    });
-
-    const position = conversionQueue.enqueue({
-      jobId: primaryJob.jobId,
-      onQueuePosition: (pos) => {
-        if (primaryJob.latestEvent.status === 'queued') {
-          this.emitProgress(primaryJob, {
-            ...primaryJob.latestEvent,
-            queuePosition: pos,
-            message: `Queued (#${pos})...`,
-          });
-        }
-      },
-      run: async () => {
-        if (primaryJob.cancelled) return;
-        await this.executeSequenceExport(primaryJob, payload);
-      },
-    });
-
-    return { position, plan };
-  }
-
-  private async executeSequenceExport(
-    job: VideoJob,
-    payload: SequenceExportPayload
-  ): Promise<void> {
-    const plan = calculateSequenceBitratePlan(payload, job.metadata);
-    const mediaMap = this.collectSequenceMediaMap(payload);
-    const cues = payload.subtitleCues ?? job.subtitleCues;
-    await this.cleanupPreviousOutputs(job);
-
-    const format = payload.settings.output.format;
-    const ext = getExtensionForFormat(format);
-    const baseName =
-      path
-        .parse(job.metadata.originalName)
-        .name.replace(/[^a-zA-Z0-9._-]+/g, '_')
-        .slice(0, 55) || 'sequence';
-
-    const splitCfg = payload.settings.output.split;
-    const splitEnabled = splitCfg.enabled && !isAudioOnlyFormat(format);
-
-    if (splitEnabled) {
-      const win = computeSequenceWindow(payload);
-      const estimatedTotal =
-        plan.estimatedOutputBytes ?? Math.max(job.metadata.fileSizeBytes, 2 * 1024 * 1024);
-      const partPlans = planAutoSplits({
-        totalDuration: win.duration,
-        mode: splitCfg.mode,
-        maxDurationSec: splitCfg.maxDurationSec ?? 60,
-        maxBytes: splitCfg.maxBytes,
-        estimatedTotalBytes: estimatedTotal,
-        snapToMarkers: splitCfg.snapToMarkers,
-        sceneTimestamps: job.analysis?.scenes ?? [],
-        silences: job.analysis?.silences ?? [],
-      });
-
-      const completedParts: StoredOutputPart[] = [];
-      let totalBytes = 0;
-      let lastEncoder = 'libx264';
-
-      try {
-        for (let i = 0; i < partPlans.length; i++) {
-          if (job.cancelled) throw new Error('Export cancelled.');
-          const p = partPlans[i];
-          const partPayload: SequenceExportPayload = {
-            ...payload,
-            settings: {
-              ...payload.settings,
-              output: {
-                ...payload.settings.output,
-                split: { ...splitCfg, enabled: false },
-                ...(splitCfg.mode === 'size' && splitCfg.maxBytes
-                  ? {
-                      sizeMode: 'target_size' as const,
-                      targetSizeBytes: splitCfg.maxBytes,
-                      strictMaxSize: true,
-                    }
-                  : {}),
-              },
-            },
-          };
-          const partWin = { start: win.start + p.startTime, end: win.start + p.endTime };
-          const partPlan = calculateSequenceBitratePlan(
-            {
-              ...partPayload,
-              workAreaIn: partWin.start,
-              workAreaOut: partWin.end,
-              settings: {
-                ...partPayload.settings,
-                output: { ...partPayload.settings.output, exportRange: 'in_out' },
-              },
-            },
-            job.metadata
-          );
-
-          const partNum = String(p.index).padStart(2, '0');
-          const partName = `${baseName}_part${partNum}${ext}`;
-          const partPath = path.join(job.jobDir, partName);
-          const passLog = path.join(job.jobDir, `passlog_${job.jobId}_sp${partNum}`);
-
-          const res = await runSequenceConversion({
-            payload: partPayload,
-            mediaMap,
-            outputPath: partPath,
-            passLogPrefix: passLog,
-            plan: partPlan,
-            subtitleCues: cues,
-            overrideWindow: partWin,
-            onProgress: (info) => {
-              const overall = ((i + info.percent / 100) / partPlans.length) * 96;
-              this.emitProgress(job, {
-                jobId: job.jobId,
-                status: 'converting',
-                pass: i + 1,
-                totalPasses: partPlans.length,
-                percent: Number(overall.toFixed(1)),
-                speed: info.speed,
-                etaSeconds: info.etaSeconds,
-                format,
-                encoderUsed: info.encoderUsed,
-                message: `Part ${i + 1}/${partPlans.length}: ${info.message}`,
-              });
-            },
-            onProcessSpawned: (proc) => {
-              job.activeProcess = proc;
-            },
-            isCancelled: () => job.cancelled,
-          });
-
-          lastEncoder = res.encoderUsed;
-          totalBytes += res.outputSizeBytes;
-          completedParts.push({
-            index: p.index,
-            fileName: partName,
-            filePath: partPath,
-            sizeBytes: res.outputSizeBytes,
-            duration: p.duration,
-            startTime: p.startTime,
-            endTime: p.endTime,
-          });
-        }
-
-        job.activeProcess = null;
-        job.outputParts = completedParts;
-        if (completedParts[0]) {
-          job.outputPath = completedParts[0].filePath;
-          job.outputFileName = completedParts[0].fileName;
-        }
-
-        const zipName = `${baseName}_parts.zip`;
-        const zipPath = path.join(job.jobDir, zipName);
-        await createZipArchive(
-          completedParts.map((c) => ({ filePath: c.filePath, archiveName: c.fileName })),
-          zipPath
-        );
-        job.zipPath = zipPath;
-        job.zipFileName = zipName;
-
-        this.emitProgress(job, {
-          jobId: job.jobId,
-          status: 'completed',
-          pass: partPlans.length,
-          totalPasses: partPlans.length,
-          percent: 100,
-          speed: null,
-          etaSeconds: 0,
-          format,
-          encoderUsed: lastEncoder,
-          message: `Sequence split complete (${completedParts.length} parts ready)!`,
-          outputFileName: completedParts[0]?.fileName,
-          outputSizeBytes: totalBytes,
-          outputDuration: plan.outputDuration,
-          outputWidth: plan.outputWidth,
-          outputHeight: plan.outputHeight,
-          outputParts: completedParts.map(({ filePath: _fp, ...pub }) => pub),
-          zipFileName: zipName,
-        });
-      } catch (err) {
-        job.activeProcess = null;
-        for (const p of completedParts) await safeUnlink(p.filePath);
-        job.outputParts = [];
-        const msg = err instanceof Error ? err.message : 'Split sequence export failed.';
-        this.emitProgress(job, {
-          jobId: job.jobId,
-          status: job.cancelled ? 'cancelled' : 'failed',
-          pass: job.latestEvent.pass,
-          totalPasses: job.latestEvent.totalPasses,
-          percent: job.latestEvent.percent,
-          speed: null,
-          etaSeconds: null,
-          format,
-          message: msg,
-          error: job.cancelled ? undefined : msg,
-        });
-      }
-      return;
-    }
-
-    // Single Sequence Export
-    const dimSuffix = plan.outputWidth > 0 ? `_${plan.outputWidth}x${plan.outputHeight}` : '';
-    const outputFileName = `${baseName}_seq${dimSuffix}${ext}`;
-    const outputPath = path.join(job.jobDir, outputFileName);
-    const passLogPrefix = path.join(job.jobDir, `passlog_seq_${job.jobId}`);
-
-    job.outputPath = outputPath;
-    job.outputFileName = outputFileName;
-
-    this.emitProgress(job, {
-      jobId: job.jobId,
-      status: 'converting',
-      pass: 1,
-      totalPasses: plan.twoPass ? 2 : 1,
-      percent: 0,
-      speed: null,
-      etaSeconds: null,
-      format,
-      message: 'Starting multi-track sequence render...',
-    });
-
-    try {
-      const res = await runSequenceConversion({
-        payload,
-        mediaMap,
-        outputPath,
-        passLogPrefix,
-        plan,
-        subtitleCues: cues,
-        onProgress: (info) =>
-          this.emitProgress(job, {
-            jobId: job.jobId,
-            status: 'converting',
-            format,
-            ...info,
-          }),
-        onProcessSpawned: (proc) => {
-          job.activeProcess = proc;
-        },
-        isCancelled: () => job.cancelled,
-      });
-
-      job.activeProcess = null;
-      this.emitProgress(job, {
-        jobId: job.jobId,
-        status: 'completed',
-        pass: plan.twoPass ? 2 : 1,
-        totalPasses: plan.twoPass ? 2 : 1,
-        percent: 100,
-        speed: null,
-        etaSeconds: 0,
-        format,
-        encoderUsed: res.encoderUsed,
-        message: res.adjustedRetry
-          ? 'Sequence exported within strict target size!'
-          : `Sequence export (${format.toUpperCase()}) complete!`,
-        outputFileName,
-        outputSizeBytes: res.outputSizeBytes,
-        outputDuration: plan.outputDuration,
-        outputWidth: plan.outputWidth,
-        outputHeight: plan.outputHeight,
-      });
-    } catch (err) {
-      job.activeProcess = null;
-      await safeUnlink(outputPath);
-      job.outputPath = null;
-      job.outputFileName = null;
-      const msg = err instanceof Error ? err.message : 'Sequence export failed.';
-      this.emitProgress(job, {
-        jobId: job.jobId,
-        status: job.cancelled ? 'cancelled' : 'failed',
-        pass: job.latestEvent.pass,
-        totalPasses: job.latestEvent.totalPasses,
-        percent: job.latestEvent.percent,
-        speed: null,
-        etaSeconds: null,
-        format,
-        message: msg,
-        error: job.cancelled ? undefined : msg,
-      });
-    }
   }
 
   /**

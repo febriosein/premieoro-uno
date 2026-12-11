@@ -1,11 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type {
+  AdvancedExportSettings,
   BitratePlan,
   ConversionRequest,
   EditDecisionList,
-  ExportFormat,
   SequenceExportPayload,
   SubtitleCue,
   VideoMetadata,
@@ -18,15 +20,35 @@ import {
 } from './bitrateCalculator.js';
 import { normalizeToEdl } from './edlNormalizer.js';
 import { getCachedHardwareEncoderInfo } from './encoderDetect.js';
+import {
+  buildAudioEncodeArgs,
+  buildChapterMetadata,
+  buildContainerArgs,
+  buildMetadataArgs,
+  buildVideoEncodeArgs,
+  getEmbeddedSubtitleCodec,
+  graphPixelFormatFor,
+  isCpuTwoPass,
+  isVideoCodecFormat,
+  resolveAdvancedSettings,
+  resolveFrameRate,
+  resolveHardwareEncoder,
+  resolveVideoRateControl,
+  supportsChapters,
+  type VideoCodecFormat,
+} from './exportEncoder.js';
 import { getFfmpegPath } from './ffmpegPaths.js';
 import { buildFilterGraph, escapeFfmpegFilterPath } from './filterGraphBuilder.js';
 import {
   calculateSequenceBitratePlan,
   compileSequenceFilterGraph,
   computeSequenceWindow,
+  resolveSequenceFrameRate,
   type MediaSourceEntry,
 } from './sequenceCompiler.js';
-import { cuesToAss, remapCuesForEdl } from './subtitleUtils.js';
+import { cuesToAss, cuesToSrt, remapCuesForEdl } from './subtitleUtils.js';
+
+export { getExtensionForFormat } from './exportEncoder.js';
 
 export interface RunConversionOptions {
   inputPath: string;
@@ -54,26 +76,8 @@ export interface RunConversionResult {
   outputSizeBytes: number;
   adjustedRetry: boolean;
   encoderUsed: string;
-}
-
-export function getExtensionForFormat(format: ExportFormat): string {
-  switch (format) {
-    case 'hevc':
-    case 'mp4':
-      return '.mp4';
-    case 'webm':
-      return '.webm';
-    case 'gif':
-      return '.gif';
-    case 'webp':
-      return '.webp';
-    case 'mp3':
-      return '.mp3';
-    case 'm4a':
-      return '.m4a';
-    case 'opus':
-      return '.opus';
-  }
+  /** Extra notes about what the encoder did (e.g. embedded caption / chapter counts). */
+  notes?: string[];
 }
 
 function parseSpeedMultiplier(speedStr: string | null): number | null {
@@ -81,6 +85,31 @@ function parseSpeedMultiplier(speedStr: string | null): number | null {
   const cleaned = speedStr.replace(/x$/i, '').trim();
   const num = Number(cleaned);
   return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+/** Graphs longer than this go through -filter_complex_script (Windows caps a command line at 32 767 chars). */
+export const INLINE_FILTER_GRAPH_LIMIT = 6000;
+
+/**
+ * Moves an over-long `-filter_complex` graph (keyframed effects carry per-frame commands) into a
+ * script file. Returns the arguments to run and the file to delete once FFmpeg exits.
+ */
+export function externalizeLongFilterGraph(
+  args: string[],
+  scriptDir: string = os.tmpdir()
+): { args: string[]; scriptPath: string | null } {
+  const idx = args.indexOf('-filter_complex');
+  if (idx < 0 || idx + 1 >= args.length || args[idx + 1].length <= INLINE_FILTER_GRAPH_LIMIT) {
+    return { args, scriptPath: null };
+  }
+  const scriptPath = path.join(
+    scriptDir,
+    `mp4studio-graph-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`
+  );
+  writeFileSync(scriptPath, args[idx + 1], 'utf8');
+  const out = [...args];
+  out.splice(idx, 2, '-filter_complex_script', scriptPath);
+  return { args: out, scriptPath };
 }
 
 function executeFfmpegPass(options: {
@@ -92,7 +121,17 @@ function executeFfmpegPass(options: {
 }): Promise<void> {
   return new Promise((resolve, reject) => {
     const ffmpegPath = getFfmpegPath();
-    const proc = spawn(ffmpegPath, [...options.args, '-progress', 'pipe:1', '-nostats'], {
+    let prepared: { args: string[]; scriptPath: string | null };
+    try {
+      prepared = externalizeLongFilterGraph(options.args);
+    } catch (err) {
+      reject(new Error(`Gagal menyiapkan filter graph FFmpeg: ${(err as Error).message}`));
+      return;
+    }
+    const removeScript = () => {
+      if (prepared.scriptPath) void safeUnlink(prepared.scriptPath);
+    };
+    const proc = spawn(ffmpegPath, [...prepared.args, '-progress', 'pipe:1', '-nostats'], {
       windowsHide: true,
     });
 
@@ -140,10 +179,12 @@ function executeFfmpegPass(options: {
     });
 
     proc.on('error', (err) => {
+      removeScript();
       reject(new Error(`Gagal menjalankan FFmpeg: ${err.message}`));
     });
 
     proc.on('close', (code) => {
+      removeScript();
       if (options.isCancelled()) {
         reject(new Error('Konversi dibatalkan oleh pengguna.'));
         return;
@@ -158,87 +199,207 @@ function executeFfmpegPass(options: {
   });
 }
 
-function buildGpuCrfArgs(
-  format: 'mp4' | 'hevc',
-  crf: number
-): { encoder: string; args: string[] } | null {
-  const hw = getCachedHardwareEncoderInfo();
-  if (!hw.available) return null;
-
-  if (format === 'mp4') {
-    if (hw.h264Encoder === 'h264_nvenc') {
-      return {
-        encoder: 'h264_nvenc',
-        args: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', String(crf), '-b:v', '0'],
-      };
-    }
-    if (hw.h264Encoder === 'h264_amf') {
-      return {
-        encoder: 'h264_amf',
-        args: ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', String(crf), '-qp_p', String(crf)],
-      };
-    }
-    if (hw.h264Encoder === 'h264_qsv') {
-      return {
-        encoder: 'h264_qsv',
-        args: ['-c:v', 'h264_qsv', '-global_quality', String(crf)],
-      };
-    }
-  } else if (format === 'hevc' && hw.hevcEncoder) {
-    if (hw.hevcEncoder === 'hevc_nvenc') {
-      return {
-        encoder: 'hevc_nvenc',
-        args: [
-          '-c:v',
-          'hevc_nvenc',
-          '-preset',
-          'p4',
-          '-rc',
-          'vbr',
-          '-cq',
-          String(crf),
-          '-b:v',
-          '0',
-          '-tag:v',
-          'hvc1',
-        ],
-      };
-    }
-    if (hw.hevcEncoder === 'hevc_amf') {
-      return {
-        encoder: 'hevc_amf',
-        args: [
-          '-c:v',
-          'hevc_amf',
-          '-rc',
-          'cqp',
-          '-qp_i',
-          String(crf),
-          '-qp_p',
-          String(crf),
-          '-tag:v',
-          'hvc1',
-        ],
-      };
-    }
-    if (hw.hevcEncoder === 'hevc_qsv') {
-      return {
-        encoder: 'hevc_qsv',
-        args: ['-c:v', 'hevc_qsv', '-global_quality', String(crf), '-tag:v', 'hvc1'],
-      };
-    }
-  }
-  return null;
+export interface EncodeRunArgs {
+  /** Inputs, -filter_complex and -map arguments. */
+  inputArgs: string[];
+  /** Output options placed after the codec args (subtitle stream codec, metadata, chapters). */
+  outputArgs: string[];
+  /** Whether an audio stream is mapped in this run. */
+  hasAudio: boolean;
 }
 
-function buildAudioEncodeArgs(format: ExportFormat, bitrateKbps: number): string[] {
-  if (format === 'webm' || format === 'opus') {
-    return ['-c:a', 'libopus', '-b:a', `${bitrateKbps}k`, '-ac', '2'];
+export interface VideoEncodeStageOptions {
+  format: VideoCodecFormat;
+  plan: BitratePlan;
+  adv: AdvancedExportSettings;
+  useGpu: boolean;
+  fps: number;
+  /** analysis = video-only first pass; final = muxed output with audio/extras. */
+  buildRunArgs: (mode: 'analysis' | 'final') => EncodeRunArgs;
+  outputPath: string;
+  passLogPrefix: string;
+  expectedDuration: number;
+  /** Enforce file size ≤ this value (strict target-size mode) by re-encoding when exceeded. */
+  strictTargetBytes: number | null;
+  /** Progress already consumed by earlier stages (e.g. stabilization analysis). */
+  progressOffset?: number;
+  passOffset?: number;
+  messages?: {
+    analyze?: string;
+    encode?: (encoder: string, label: string) => string;
+    adjust?: string;
+  };
+  onProgress: RunConversionOptions['onProgress'];
+  onProcessSpawned: (proc: ChildProcess) => void;
+  isCancelled: () => boolean;
+}
+
+const VIDEO_FORMAT_LABEL: Record<VideoCodecFormat, string> = {
+  mp4: 'H.264',
+  hevc: 'HEVC',
+  av1: 'AV1',
+  webm: 'VP9',
+  prores: 'ProRes',
+};
+
+/**
+ * Shared video encode stage for every video container (MP4 H.264, HEVC, AV1, WebM VP9,
+ * ProRes MOV): picks CPU vs GPU encoder, runs CRF / CBR / VBR 1-pass / VBR 2-pass /
+ * target-size rate control and enforces strict size limits with a corrective re-encode.
+ */
+export async function runVideoEncodeStage(opts: VideoEncodeStageOptions): Promise<RunConversionResult> {
+  const { format, plan, adv } = opts;
+  const nullTarget = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const rate = resolveVideoRateControl(plan, format);
+  const hwEncoder = opts.useGpu ? resolveHardwareEncoder(format, getCachedHardwareEncoderInfo()) : null;
+  const cpuTwoPass = !hwEncoder && isCpuTwoPass(rate);
+  const label = VIDEO_FORMAT_LABEL[format];
+  const offset = opts.progressOffset ?? 0;
+  const span = 100 - offset;
+  const passOffset = opts.passOffset ?? 0;
+  const totalPasses = (cpuTwoPass ? 2 : 1) + passOffset;
+  const baseBitrate = plan.videoBitrateKbps;
+  const peak = plan.maxBitrateKbps ?? adv.maxBitrateKbps ?? null;
+
+  const encodeMsg = (encoder: string) =>
+    opts.messages?.encode?.(encoder, label) ?? `Encoding ${label} (${encoder})...`;
+
+  const buildEnc = (pass: 1 | 2 | undefined, bitrate: number | null) =>
+    buildVideoEncodeArgs({
+      format,
+      rateControl: rate,
+      crf: plan.crf,
+      videoBitrateKbps: bitrate,
+      maxBitrateKbps: peak,
+      adv,
+      fps: opts.fps,
+      hwEncoder,
+      pass,
+      passLogPrefix: opts.passLogPrefix,
+    });
+
+  const runFinal = async (bitrate: number | null, message: string, pctFrom: number) => {
+    const run = opts.buildRunArgs('final');
+    const enc = buildEnc(cpuTwoPass ? 2 : undefined, bitrate);
+    const audioArgs = run.hasAudio
+      ? buildAudioEncodeArgs(format, plan.audioBitrateKbps, adv)
+      : ['-an'];
+    await executeFfmpegPass({
+      args: [
+        ...run.inputArgs,
+        ...enc.args,
+        '-pix_fmt',
+        enc.pixFmt,
+        ...buildContainerArgs(format),
+        ...audioArgs,
+        ...run.outputArgs,
+        opts.outputPath,
+      ],
+      expectedDuration: opts.expectedDuration,
+      onProgress: (pct, speed, eta) =>
+        opts.onProgress({
+          pass: totalPasses,
+          totalPasses,
+          percent: Number(Math.min(99.5, pctFrom + (pct / 100) * (100 - pctFrom)).toFixed(1)),
+          speed,
+          etaSeconds: eta,
+          message,
+          encoderUsed: enc.encoder,
+        }),
+      onProcessSpawned: opts.onProcessSpawned,
+      isCancelled: opts.isCancelled,
+    });
+    return enc.encoder;
+  };
+
+  let encoderUsed: string;
+  let finalStartPct = offset;
+
+  if (cpuTwoPass) {
+    const analysis = opts.buildRunArgs('analysis');
+    const enc1 = buildEnc(1, baseBitrate);
+    const pass1End = offset + span * 0.5;
+    await executeFfmpegPass({
+      args: [...analysis.inputArgs, ...enc1.args, '-pix_fmt', enc1.pixFmt, '-an', '-f', 'null', nullTarget],
+      expectedDuration: opts.expectedDuration,
+      onProgress: (pct, speed, eta) =>
+        opts.onProgress({
+          pass: 1 + passOffset,
+          totalPasses,
+          percent: Number(Math.min(pass1End - 0.5, offset + (pct / 100) * span * 0.5).toFixed(1)),
+          speed,
+          etaSeconds: eta,
+          message: opts.messages?.analyze ?? `Pass 1/2: Analyzing ${label} complexity...`,
+          encoderUsed: enc1.encoder,
+        }),
+      onProcessSpawned: opts.onProcessSpawned,
+      isCancelled: opts.isCancelled,
+    });
+    if (opts.isCancelled()) throw new Error('Export cancelled.');
+    finalStartPct = pass1End;
+    encoderUsed = await runFinal(
+      baseBitrate,
+      cpuTwoPass ? `Pass 2/2: ${encodeMsg(enc1.encoder)}` : encodeMsg(enc1.encoder),
+      finalStartPct
+    );
+  } else {
+    const preview = buildEnc(undefined, baseBitrate);
+    encoderUsed = await runFinal(baseBitrate, encodeMsg(preview.encoder), finalStartPct);
   }
-  if (format === 'mp3') {
-    return ['-c:a', 'libmp3lame', '-b:a', `${bitrateKbps}k`, '-ac', '2'];
+
+  let st = await fs.stat(opts.outputPath);
+  let adjustedRetry = false;
+
+  if (
+    opts.strictTargetBytes &&
+    rate === 'target_size' &&
+    baseBitrate &&
+    st.size > opts.strictTargetBytes
+  ) {
+    const ratio = (opts.strictTargetBytes * 0.94) / st.size;
+    const adjusted = Math.max(25, Math.floor(baseBitrate * ratio));
+    if (adjusted < baseBitrate) {
+      adjustedRetry = true;
+      encoderUsed = await runFinal(
+        adjusted,
+        opts.messages?.adjust ?? 'Adjusting bitrate to stay strictly within target size...',
+        finalStartPct
+      );
+      st = await fs.stat(opts.outputPath);
+    }
   }
-  return ['-c:a', 'aac', '-b:a', `${bitrateKbps}k`, '-ac', '2'];
+
+  return { outputSizeBytes: st.size, adjustedRetry, encoderUsed };
+}
+
+/**
+ * Extracts a single JPEG poster frame from an exported video.
+ */
+export async function extractThumbnail(
+  videoPath: string,
+  outputPath: string,
+  atSec: number
+): Promise<void> {
+  await executeFfmpegPass({
+    args: [
+      '-y',
+      '-ss',
+      Math.max(0, atSec).toFixed(3),
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      '-vf',
+      "scale='min(1920,iw)':-2",
+      '-q:v',
+      '3',
+      outputPath,
+    ],
+    expectedDuration: 1,
+    onProgress: () => undefined,
+    onProcessSpawned: () => undefined,
+    isCancelled: () => false,
+  });
 }
 
 function synthesizeMetadataFallback(plan: BitratePlan, req: ConversionRequest): VideoMetadata {
@@ -274,6 +435,7 @@ export async function runMp4Conversion(opts: RunConversionOptions): Promise<RunC
     opts.metadata ?? synthesizeMetadataFallback(plan, opts.request as ConversionRequest);
   const edl = normalizeToEdl(opts.request, fallbackMeta);
   const format = edl.output.format;
+  const adv = resolveAdvancedSettings(edl.output.advanced);
   const expectedDuration = plan.outputDuration || plan.trimmedDuration;
   const nullTarget = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
@@ -378,11 +540,13 @@ export async function runMp4Conversion(opts: RunConversionOptions): Promise<RunC
       if (graph.audioMap) {
         args.push('-map', graph.audioMap);
       }
-      args.push('-vn', ...buildAudioEncodeArgs(format, plan.audioBitrateKbps));
-      if (format === 'm4a') {
-        args.push('-movflags', '+faststart');
-      }
-      args.push(outputPath);
+      args.push(
+        '-vn',
+        ...buildAudioEncodeArgs(format, plan.audioBitrateKbps, adv),
+        ...buildContainerArgs(format),
+        ...buildMetadataArgs(adv, null),
+        outputPath
+      );
 
       await executeFfmpegPass({
         args,
@@ -524,8 +688,10 @@ export async function runMp4Conversion(opts: RunConversionOptions): Promise<RunC
       return { outputSizeBytes: stat.size, adjustedRetry: false, encoderUsed: 'libwebp' };
     }
 
-    // Video exports: mp4 (H.264), hevc (H.265), webm (VP9)
-    const videoFormat = format as 'mp4' | 'hevc' | 'webm';
+    // Video exports: MP4 H.264, HEVC, AV1, WebM VP9, ProRes MOV
+    if (!isVideoCodecFormat(format)) {
+      throw new Error(`Format ekspor ${format} tidak didukung.`);
+    }
     const assembleMappedArgs = (includeAudioInPass: boolean): string[] => {
       const passGraph = includeAudioInPass
         ? graph
@@ -552,224 +718,35 @@ export async function runMp4Conversion(opts: RunConversionOptions): Promise<RunC
       return args;
     };
 
-    const audioArgs = plan.includeAudio
-      ? buildAudioEncodeArgs(videoFormat, plan.audioBitrateKbps)
-      : ['-an'];
-
-    // 4. Single-pass CRF mode (with optional GPU acceleration)
-    if (!plan.twoPass) {
-      const crf = plan.crf ?? 23;
-      let encoderUsed =
-        videoFormat === 'hevc' ? 'libx265' : videoFormat === 'webm' ? 'libvpx-vp9' : 'libx264';
-      let videoCodecArgs: string[];
-
-      const gpuAttempt =
-        edl.output.useGpu && (videoFormat === 'mp4' || videoFormat === 'hevc')
-          ? buildGpuCrfArgs(videoFormat, crf)
-          : null;
-
-      if (gpuAttempt) {
-        encoderUsed = gpuAttempt.encoder;
-        videoCodecArgs = gpuAttempt.args;
-      } else if (videoFormat === 'hevc') {
-        videoCodecArgs = ['-c:v', 'libx265', '-preset', 'medium', '-crf', String(crf), '-tag:v', 'hvc1'];
-      } else if (videoFormat === 'webm') {
-        videoCodecArgs = [
-          '-c:v',
-          'libvpx-vp9',
-          '-crf',
-          String(crf),
-          '-b:v',
-          '0',
-          '-deadline',
-          'good',
-          '-cpu-used',
-          '4',
-        ];
-      } else {
-        videoCodecArgs = ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf)];
-      }
-
-      const args = [
-        ...assembleMappedArgs(plan.includeAudio),
-        ...videoCodecArgs,
-        '-pix_fmt',
-        'yuv420p',
-        ...(videoFormat !== 'webm' ? ['-movflags', '+faststart'] : []),
-        ...audioArgs,
-        outputPath,
-      ];
-
-      const offsetPct = vidstabTrfPath ? 25 : 0;
-      const scalePct = vidstabTrfPath ? 0.75 : 1;
-
-      await executeFfmpegPass({
-        args,
-        expectedDuration,
-        onProgress: (pct, speed, eta) => {
-          opts.onProgress({
-            pass: vidstabTrfPath ? 2 : 1,
-            totalPasses: vidstabTrfPath ? 2 : 1,
-            percent: Number((offsetPct + pct * scalePct).toFixed(1)),
-            speed,
-            etaSeconds: eta,
-            message: `Mengonversi ke ${videoFormat.toUpperCase()} (${encoderUsed})...`,
-            encoderUsed,
-          });
-        },
-        onProcessSpawned: opts.onProcessSpawned,
-        isCancelled: opts.isCancelled,
-      });
-
-      const stat = await fs.stat(outputPath);
-      return { outputSizeBytes: stat.size, adjustedRetry: false, encoderUsed };
-    }
-
-    // 5. Two-pass Target-Size mode (exact bitrate accuracy)
-    const videoBitrateKbps = plan.videoBitrateKbps ?? 500;
-    const encoderUsed =
-      videoFormat === 'hevc' ? 'libx265' : videoFormat === 'webm' ? 'libvpx-vp9' : 'libx264';
-    const x265StatsPath = `${passLogPrefix}_x265.log`;
-
-    const buildTwoPassVideoArgs = (passNum: 1 | 2, bitrateKbps: number): string[] => {
-      if (videoFormat === 'hevc') {
-        const escapedStats = x265StatsPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-        return [
-          '-c:v',
-          'libx265',
-          '-preset',
-          'medium',
-          '-b:v',
-          `${bitrateKbps}k`,
-          '-x265-params',
-          `pass=${passNum}:stats=${escapedStats}`,
-          '-tag:v',
-          'hvc1',
-        ];
-      }
-      if (videoFormat === 'webm') {
-        return [
-          '-c:v',
-          'libvpx-vp9',
-          '-b:v',
-          `${bitrateKbps}k`,
-          '-pass',
-          String(passNum),
-          '-passlogfile',
-          passLogPrefix,
-          '-deadline',
-          'good',
-          '-cpu-used',
-          passNum === 1 ? '5' : '3',
-        ];
-      }
-      return [
-        '-c:v',
-        'libx264',
-        '-preset',
-        'medium',
-        '-b:v',
-        `${bitrateKbps}k`,
-        '-pass',
-        String(passNum),
-        '-passlogfile',
-        passLogPrefix,
-      ];
-    };
-
-    const stabOffset = vidstabTrfPath ? 20 : 0;
-    const passWeight = vidstabTrfPath ? 40 : 50;
-
-    // Pass 1
-    const pass1Args = [
-      ...assembleMappedArgs(false),
-      ...buildTwoPassVideoArgs(1, videoBitrateKbps),
-      '-pix_fmt',
-      'yuv420p',
-      '-an',
-      '-f',
-      'null',
-      nullTarget,
-    ];
-
-    await executeFfmpegPass({
-      args: pass1Args,
+    return await runVideoEncodeStage({
+      format,
+      plan,
+      adv,
+      useGpu: edl.output.useGpu,
+      fps: resolveFrameRate(edl.effects.fps, fallbackMeta.fps).value,
+      buildRunArgs: (mode) => ({
+        inputArgs: assembleMappedArgs(mode === 'final' && plan.includeAudio),
+        outputArgs: mode === 'final' ? buildMetadataArgs(adv, null) : [],
+        hasAudio: mode === 'final' && plan.includeAudio,
+      }),
+      outputPath,
+      passLogPrefix,
       expectedDuration,
-      onProgress: (pct, speed, eta) => {
-        const overall = Math.min(stabOffset + passWeight - 0.5, stabOffset + (pct / 100) * passWeight);
-        opts.onProgress({
-          pass: 1,
-          totalPasses: 2,
-          percent: Number(overall.toFixed(1)),
-          speed,
-          etaSeconds: eta,
-          message: 'Pass 1/2: Menganalisis kompleksitas video...',
-          encoderUsed,
-        });
+      strictTargetBytes:
+        edl.output.strictMaxSize !== false && edl.output.targetSizeBytes
+          ? edl.output.targetSizeBytes
+          : null,
+      progressOffset: vidstabTrfPath ? 25 : 0,
+      passOffset: vidstabTrfPath ? 1 : 0,
+      messages: {
+        analyze: 'Pass 1/2: Menganalisis kompleksitas video...',
+        encode: (encoder, label) => `Mengonversi ke ${label} (${encoder})...`,
+        adjust: 'Menyesuaikan bitrate agar ukuran tidak melebihi batas target...',
       },
+      onProgress: opts.onProgress,
       onProcessSpawned: opts.onProcessSpawned,
       isCancelled: opts.isCancelled,
     });
-
-    if (opts.isCancelled()) {
-      throw new Error('Konversi dibatalkan oleh pengguna.');
-    }
-
-    const runPass2 = async (bitrateKbps: number, passMsg: string) => {
-      const pass2Args = [
-        ...assembleMappedArgs(plan.includeAudio),
-        ...buildTwoPassVideoArgs(2, bitrateKbps),
-        '-pix_fmt',
-        'yuv420p',
-        ...(videoFormat !== 'webm' ? ['-movflags', '+faststart'] : []),
-        ...audioArgs,
-        outputPath,
-      ];
-
-      await executeFfmpegPass({
-        args: pass2Args,
-        expectedDuration,
-        onProgress: (pct, speed, eta) => {
-          const base = stabOffset + passWeight;
-          const overall = Math.min(99.5, base + (pct / 100) * (100 - base));
-          opts.onProgress({
-            pass: 2,
-            totalPasses: 2,
-            percent: Number(overall.toFixed(1)),
-            speed,
-            etaSeconds: eta,
-            message: passMsg,
-            encoderUsed,
-          });
-        },
-        onProcessSpawned: opts.onProcessSpawned,
-        isCancelled: opts.isCancelled,
-      });
-    };
-
-    await runPass2(videoBitrateKbps, `Pass 2/2: Mengemas ${videoFormat.toUpperCase()} sesuai target ukuran...`);
-
-    let stat = await fs.stat(outputPath);
-    let adjustedRetry = false;
-
-    if (
-      edl.output.strictMaxSize !== false &&
-      edl.output.targetSizeBytes &&
-      stat.size > edl.output.targetSizeBytes
-    ) {
-      const ratio = (edl.output.targetSizeBytes * 0.94) / stat.size;
-      const adjustedVideoKbps = Math.max(25, Math.floor(videoBitrateKbps * ratio));
-      if (adjustedVideoKbps < videoBitrateKbps) {
-        adjustedRetry = true;
-        await runPass2(
-          adjustedVideoKbps,
-          'Menyesuaikan bitrate agar ukuran tidak melebihi batas target...'
-        );
-        stat = await fs.stat(outputPath);
-      }
-    }
-
-    return { outputSizeBytes: stat.size, adjustedRetry, encoderUsed };
   } finally {
     await cleanupPassLogs(passLogPrefix);
     if (vidstabTrfPath) await safeUnlink(vidstabTrfPath);
@@ -971,6 +948,31 @@ export async function generateComparisonSample(params: {
  * Runs full multi-track Premiere Sequence conversion (V1/V2/V3 + A1/A2 + C1)
  * across all export formats, 2-pass target size, GPU CRF, and optional sub-window slicing.
  */
+/**
+ * Rebases subtitle cues that overlap [start, end) onto a 0-based export timeline.
+ */
+export function shiftCuesToWindow(
+  cues: SubtitleCue[],
+  start: number,
+  end: number
+): SubtitleCue[] {
+  const duration = Math.max(0, end - start);
+  return cues
+    .filter((c) => c.end > start + 0.05 && c.start < end - 0.05)
+    .map((c, idx) => ({
+      id: `seqc-${idx}`,
+      start: Number(Math.max(0, c.start - start).toFixed(3)),
+      end: Number(Math.min(duration, c.end - start).toFixed(3)),
+      text: c.text,
+    }))
+    .filter((c) => c.end > c.start);
+}
+
+/**
+ * Renders a multi-track sequence window to any export format. Handles caption burn-in or
+ * soft (embedded) caption tracks, marker chapters, metadata tags/stripping, and delegates
+ * video encoding (CPU/GPU, CRF / CBR / VBR / target size, ProRes) to runVideoEncodeStage.
+ */
 export async function runSequenceConversion(opts: {
   payload: SequenceExportPayload;
   mediaMap: Map<string, MediaSourceEntry>;
@@ -985,12 +987,12 @@ export async function runSequenceConversion(opts: {
 }): Promise<RunConversionResult> {
   const { payload, mediaMap, outputPath, passLogPrefix, plan } = opts;
   const format = payload.settings.output.format;
-  const nullTarget = process.platform === 'win32' ? 'NUL' : '/dev/null';
-  let generatedAssPath: string | null = null;
-  let palettePath: string | null = null;
+  const adv = resolveAdvancedSettings(payload.settings.output.advanced);
+  const graphPixFmt = graphPixelFormatFor(format, adv);
+  const tempFiles: string[] = [];
+  const notes: string[] = [];
 
   try {
-    // Prepare C1 caption burn-in .ass aligned to sequence window
     const previewWin = compileSequenceFilterGraph({
       payload,
       mediaMap,
@@ -1002,61 +1004,98 @@ export async function runSequenceConversion(opts: {
     const seqEnd = previewWin.sequenceEnd;
     const expectedDuration = previewWin.sequenceDuration;
 
-    if (
-      payload.settings.subtitleEnabled &&
-      !isAudioOnlyFormat(format) &&
-      opts.subtitleCues &&
-      opts.subtitleCues.length > 0
-    ) {
-      const shiftedCues: SubtitleCue[] = opts.subtitleCues
-        .filter((c) => c.end > seqStart + 0.05 && c.start < seqEnd - 0.05)
-        .map((c, idx) => ({
-          id: `seqc-${idx}`,
-          start: Number(Math.max(0, c.start - seqStart).toFixed(3)),
-          end: Number(Math.min(expectedDuration, c.end - seqStart).toFixed(3)),
-          text: c.text,
-        }));
+    // Captions inside the export window, rebased to t=0
+    const windowCues =
+      payload.settings.subtitleEnabled && opts.subtitleCues && opts.subtitleCues.length > 0
+        ? shiftCuesToWindow(opts.subtitleCues, seqStart, seqEnd)
+        : [];
+    const subtitleCodec = getEmbeddedSubtitleCodec(format);
+    let assPath: string | null = null;
+    let srtInputPath: string | null = null;
 
-      if (shiftedCues.length > 0) {
-        generatedAssPath = `${passLogPrefix}_seq_captions.ass`;
+    if (windowCues.length > 0 && !isAudioOnlyFormat(format)) {
+      const burnIn =
+        adv.captionsMode === 'burn_in' || (adv.captionsMode === 'embedded' && !subtitleCodec);
+      if (burnIn) {
+        assPath = `${passLogPrefix}_seq_captions.ass`;
         await fs.writeFile(
-          generatedAssPath,
-          cuesToAss(
-            shiftedCues,
-            payload.settings.subtitleStyle,
-            plan.outputWidth,
-            plan.outputHeight
-          ),
+          assPath,
+          cuesToAss(windowCues, payload.settings.subtitleStyle, plan.outputWidth, plan.outputHeight),
           'utf8'
         );
+        tempFiles.push(assPath);
+        notes.push(`${windowCues.length} captions burned in`);
+      } else if (adv.captionsMode === 'embedded' && subtitleCodec) {
+        srtInputPath = `${passLogPrefix}_seq_captions.srt`;
+        await fs.writeFile(srtInputPath, cuesToSrt(windowCues), 'utf8');
+        tempFiles.push(srtInputPath);
+        notes.push(`${windowCues.length} captions embedded (${subtitleCodec})`);
       }
     }
 
-    const buildMapped = (includeAudio: boolean) => {
+    // Sequence markers -> chapters
+    let chaptersPath: string | null = null;
+    if (adv.chapters && supportsChapters(format)) {
+      const chapterText = buildChapterMetadata(payload.markers, { start: seqStart, end: seqEnd });
+      if (chapterText) {
+        chaptersPath = `${passLogPrefix}_chapters.txt`;
+        await fs.writeFile(chaptersPath, chapterText, 'utf8');
+        tempFiles.push(chaptersPath);
+        const count = (chapterText.match(/\[CHAPTER\]/g) ?? []).length;
+        notes.push(`${count} chapters`);
+      }
+    }
+
+    const buildRunArgs = (mode: 'analysis' | 'final', includeAudio: boolean): EncodeRunArgs => {
       const compiled = compileSequenceFilterGraph({
         payload,
         mediaMap,
         plan,
         includeAudioStream: includeAudio,
-        subtitleAssPath: generatedAssPath,
+        subtitleAssPath: assPath,
         overrideWindow: opts.overrideWindow,
+        outputPixFmt: graphPixFmt,
       });
-      const args = [...compiled.inputArgs, '-filter_complex', compiled.filterComplex];
-      if (compiled.videoMap) args.push('-map', compiled.videoMap);
-      if (includeAudio && compiled.audioMap) args.push('-map', compiled.audioMap);
-      return { args, hasAudio: compiled.hasAnyAudio };
+      const inputArgs = [...compiled.inputArgs];
+      const outputArgs: string[] = [];
+      let nextInput = compiled.inputCount;
+      let srtIdx: number | null = null;
+      let chapterIdx: number | null = null;
+
+      if (mode === 'final') {
+        if (srtInputPath && subtitleCodec) {
+          inputArgs.push('-i', srtInputPath);
+          srtIdx = nextInput++;
+        }
+        if (chaptersPath) {
+          inputArgs.push('-f', 'ffmetadata', '-i', chaptersPath);
+          chapterIdx = nextInput++;
+        }
+      }
+
+      inputArgs.push('-filter_complex', compiled.filterComplex);
+      if (compiled.videoMap) inputArgs.push('-map', compiled.videoMap);
+      const hasAudio = includeAudio && compiled.hasAnyAudio && Boolean(compiled.audioMap);
+      if (hasAudio && compiled.audioMap) inputArgs.push('-map', compiled.audioMap);
+
+      if (mode === 'final') {
+        if (srtIdx !== null && subtitleCodec) {
+          outputArgs.push('-map', `${srtIdx}:s`, '-c:s', subtitleCodec, '-metadata:s:s:0', 'language=und');
+        }
+        outputArgs.push(...buildMetadataArgs(adv, chapterIdx));
+      }
+      return { inputArgs, outputArgs, hasAudio };
     };
 
-    // 1. Audio-only export
+    // 1. Audio-only export (MP3 / M4A / Opus / WAV / FLAC)
     if (isAudioOnlyFormat(format)) {
-      const { args, hasAudio } = buildMapped(true);
-      if (!hasAudio) throw new Error('Sequence has no active audio clips to export.');
-      args.push('-vn', ...buildAudioEncodeArgs(format, plan.audioBitrateKbps));
-      if (format === 'm4a') args.push('-movflags', '+faststart');
-      args.push(outputPath);
+      const run = buildRunArgs('final', true);
+      if (!run.hasAudio) throw new Error('Sequence has no active audio clips to export.');
+      const audioArgs = buildAudioEncodeArgs(format, plan.audioBitrateKbps, adv);
+      const codecName = audioArgs[audioArgs.indexOf('-c:a') + 1] ?? format;
 
       await executeFfmpegPass({
-        args,
+        args: [...run.inputArgs, '-vn', ...audioArgs, ...buildContainerArgs(format), ...run.outputArgs, outputPath],
         expectedDuration,
         onProgress: (pct, speed, eta) =>
           opts.onProgress({
@@ -1066,25 +1105,26 @@ export async function runSequenceConversion(opts: {
             speed,
             etaSeconds: eta,
             message: `Exporting sequence audio (${format.toUpperCase()})...`,
-            encoderUsed: format,
+            encoderUsed: codecName,
           }),
         onProcessSpawned: opts.onProcessSpawned,
         isCancelled: opts.isCancelled,
       });
       const st = await fs.stat(outputPath);
-      return { outputSizeBytes: st.size, adjustedRetry: false, encoderUsed: format };
+      return { outputSizeBytes: st.size, adjustedRetry: false, encoderUsed: codecName, notes };
     }
 
-    // 2. GIF export
+    // 2. GIF export (palettegen + paletteuse)
     if (format === 'gif') {
       const gifFps = payload.settings.effects.fps ?? 12;
-      palettePath = `${passLogPrefix}_seq_pal.png`;
+      const palettePath = `${passLogPrefix}_seq_pal.png`;
+      tempFiles.push(palettePath);
       const baseComp = compileSequenceFilterGraph({
         payload,
         mediaMap,
         plan,
         includeAudioStream: false,
-        subtitleAssPath: generatedAssPath,
+        subtitleAssPath: assPath,
         overrideWindow: opts.overrideWindow,
       });
 
@@ -1114,7 +1154,7 @@ export async function runSequenceConversion(opts: {
         isCancelled: opts.isCancelled,
       });
 
-      const palInputIdx = baseComp.inputArgs.filter((a) => a === '-i').length;
+      const palInputIdx = baseComp.inputCount;
       await executeFfmpegPass({
         args: [
           ...baseComp.inputArgs,
@@ -1144,10 +1184,10 @@ export async function runSequenceConversion(opts: {
       });
 
       const st = await fs.stat(outputPath);
-      return { outputSizeBytes: st.size, adjustedRetry: false, encoderUsed: 'gif-palette' };
+      return { outputSizeBytes: st.size, adjustedRetry: false, encoderUsed: 'gif-palette', notes };
     }
 
-    // 3. WebP export
+    // 3. Animated WebP export
     if (isAnimatedImageFormat(format) && format === 'webp') {
       const webpFps = payload.settings.effects.fps ?? 15;
       const baseComp = compileSequenceFilterGraph({
@@ -1155,7 +1195,7 @@ export async function runSequenceConversion(opts: {
         mediaMap,
         plan,
         includeAudioStream: false,
-        subtitleAssPath: generatedAssPath,
+        subtitleAssPath: assPath,
         overrideWindow: opts.overrideWindow,
       });
       await executeFfmpegPass({
@@ -1191,163 +1231,41 @@ export async function runSequenceConversion(opts: {
         isCancelled: opts.isCancelled,
       });
       const st = await fs.stat(outputPath);
-      return { outputSizeBytes: st.size, adjustedRetry: false, encoderUsed: 'libwebp' };
+      return { outputSizeBytes: st.size, adjustedRetry: false, encoderUsed: 'libwebp', notes };
     }
 
-    // 4. Video export (mp4 / hevc / webm)
-    const videoFormat = format as 'mp4' | 'hevc' | 'webm';
-    const mappedFull = buildMapped(plan.includeAudio);
-    const audioArgs = mappedFull.hasAudio
-      ? buildAudioEncodeArgs(videoFormat, plan.audioBitrateKbps)
-      : ['-an'];
-
-    if (!plan.twoPass) {
-      const crf = plan.crf ?? 23;
-      let encoderUsed =
-        videoFormat === 'hevc' ? 'libx265' : videoFormat === 'webm' ? 'libvpx-vp9' : 'libx264';
-      let videoCodecArgs: string[];
-
-      const gpuAttempt =
-        payload.settings.output.useGpu && (videoFormat === 'mp4' || videoFormat === 'hevc')
-          ? buildGpuCrfArgs(videoFormat, crf)
-          : null;
-
-      if (gpuAttempt) {
-        encoderUsed = gpuAttempt.encoder;
-        videoCodecArgs = gpuAttempt.args;
-      } else if (videoFormat === 'hevc') {
-        videoCodecArgs = ['-c:v', 'libx265', '-preset', 'medium', '-crf', String(crf), '-tag:v', 'hvc1'];
-      } else if (videoFormat === 'webm') {
-        videoCodecArgs = ['-c:v', 'libvpx-vp9', '-crf', String(crf), '-b:v', '0', '-deadline', 'good', '-cpu-used', '4'];
-      } else {
-        videoCodecArgs = ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf)];
-      }
-
-      await executeFfmpegPass({
-        args: [
-          ...mappedFull.args,
-          ...videoCodecArgs,
-          '-pix_fmt',
-          'yuv420p',
-          ...(videoFormat !== 'webm' ? ['-movflags', '+faststart'] : []),
-          ...audioArgs,
-          outputPath,
-        ],
-        expectedDuration,
-        onProgress: (pct, speed, eta) =>
-          opts.onProgress({
-            pass: 1,
-            totalPasses: 1,
-            percent: Number(pct.toFixed(1)),
-            speed,
-            etaSeconds: eta,
-            message: `Rendering Sequence (${encoderUsed})...`,
-            encoderUsed,
-          }),
-        onProcessSpawned: opts.onProcessSpawned,
-        isCancelled: opts.isCancelled,
-      });
-
-      const st = await fs.stat(outputPath);
-      return { outputSizeBytes: st.size, adjustedRetry: false, encoderUsed };
+    // 4. Video export (MP4 H.264 / HEVC / AV1 / WebM VP9 / ProRes MOV)
+    if (!isVideoCodecFormat(format)) {
+      throw new Error(`Unsupported export format: ${format}`);
     }
 
-    // 5. Two-Pass Target Size Sequence Export
-    const videoBitrateKbps = plan.videoBitrateKbps ?? 500;
-    const encoderUsed =
-      videoFormat === 'hevc' ? 'libx265' : videoFormat === 'webm' ? 'libvpx-vp9' : 'libx264';
-    const x265StatsPath = `${passLogPrefix}_seq_x265.log`;
-
-    const buildTwoPassArgs = (passNum: 1 | 2, br: number): string[] => {
-      if (videoFormat === 'hevc') {
-        const esc = x265StatsPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-        return ['-c:v', 'libx265', '-preset', 'medium', '-b:v', `${br}k`, '-x265-params', `pass=${passNum}:stats=${esc}`, '-tag:v', 'hvc1'];
-      }
-      if (videoFormat === 'webm') {
-        return ['-c:v', 'libvpx-vp9', '-b:v', `${br}k`, '-pass', String(passNum), '-passlogfile', passLogPrefix, '-deadline', 'good', '-cpu-used', passNum === 1 ? '5' : '3'];
-      }
-      return ['-c:v', 'libx264', '-preset', 'medium', '-b:v', `${br}k`, '-pass', String(passNum), '-passlogfile', passLogPrefix];
-    };
-
-    const mappedPass1 = buildMapped(false);
-    await executeFfmpegPass({
-      args: [
-        ...mappedPass1.args,
-        ...buildTwoPassArgs(1, videoBitrateKbps),
-        '-pix_fmt',
-        'yuv420p',
-        '-an',
-        '-f',
-        'null',
-        nullTarget,
-      ],
+    const result = await runVideoEncodeStage({
+      format,
+      plan,
+      adv,
+      useGpu: payload.settings.output.useGpu,
+      fps: resolveSequenceFrameRate(payload, mediaMap).value,
+      buildRunArgs: (mode) => buildRunArgs(mode, mode === 'final' && plan.includeAudio),
+      outputPath,
+      passLogPrefix,
       expectedDuration,
-      onProgress: (pct, speed, eta) =>
-        opts.onProgress({
-          pass: 1,
-          totalPasses: 2,
-          percent: Number(Math.min(49.5, pct * 0.5).toFixed(1)),
-          speed,
-          etaSeconds: eta,
-          message: 'Pass 1/2: Analyzing multi-track sequence...',
-          encoderUsed,
-        }),
+      strictTargetBytes:
+        payload.settings.output.strictMaxSize !== false && payload.settings.output.targetSizeBytes
+          ? payload.settings.output.targetSizeBytes
+          : null,
+      messages: {
+        analyze: 'Pass 1/2: Analyzing multi-track sequence...',
+        encode: (encoder, label) => `Rendering sequence ${label} (${encoder})...`,
+        adjust: 'Adjusting bitrate to stay strictly within target size...',
+      },
+      onProgress: opts.onProgress,
       onProcessSpawned: opts.onProcessSpawned,
       isCancelled: opts.isCancelled,
     });
-
-    if (opts.isCancelled()) throw new Error('Export cancelled.');
-
-    const runPass2 = async (br: number, msg: string) => {
-      await executeFfmpegPass({
-        args: [
-          ...mappedFull.args,
-          ...buildTwoPassArgs(2, br),
-          '-pix_fmt',
-          'yuv420p',
-          ...(videoFormat !== 'webm' ? ['-movflags', '+faststart'] : []),
-          ...audioArgs,
-          outputPath,
-        ],
-        expectedDuration,
-        onProgress: (pct, speed, eta) =>
-          opts.onProgress({
-            pass: 2,
-            totalPasses: 2,
-            percent: Number(Math.min(99.5, 50 + pct * 0.5).toFixed(1)),
-            speed,
-            etaSeconds: eta,
-            message: msg,
-            encoderUsed,
-          }),
-        onProcessSpawned: opts.onProcessSpawned,
-        isCancelled: opts.isCancelled,
-      });
-    };
-
-    await runPass2(videoBitrateKbps, `Pass 2/2: Encoding ${videoFormat.toUpperCase()}...`);
-    let st = await fs.stat(outputPath);
-    let adjustedRetry = false;
-
-    if (
-      payload.settings.output.strictMaxSize !== false &&
-      payload.settings.output.targetSizeBytes &&
-      st.size > payload.settings.output.targetSizeBytes
-    ) {
-      const ratio = (payload.settings.output.targetSizeBytes * 0.94) / st.size;
-      const adjusted = Math.max(25, Math.floor(videoBitrateKbps * ratio));
-      if (adjusted < videoBitrateKbps) {
-        adjustedRetry = true;
-        await runPass2(adjusted, 'Adjusting bitrate to stay strictly within target size...');
-        st = await fs.stat(outputPath);
-      }
-    }
-
-    return { outputSizeBytes: st.size, adjustedRetry, encoderUsed };
+    return { ...result, notes };
   } finally {
     await cleanupPassLogs(passLogPrefix);
-    if (generatedAssPath) await safeUnlink(generatedAssPath);
-    if (palettePath) await safeUnlink(palettePath);
+    for (const f of tempFiles) await safeUnlink(f);
   }
 }
 

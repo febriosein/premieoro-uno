@@ -44,15 +44,16 @@ export async function detectHardwareEncoders(): Promise<HardwareEncoderInfo> {
   if (cachedHwInfo) return cachedHwInfo;
 
   const ffmpegPath = getFfmpegPath();
-  const h264Candidates: Array<{ name: string; label: string; hevc: string }> = [
-    { name: 'h264_nvenc', label: 'NVIDIA NVENC', hevc: 'hevc_nvenc' },
-    { name: 'h264_amf', label: 'AMD AMF', hevc: 'hevc_amf' },
-    { name: 'h264_qsv', label: 'Intel QuickSync', hevc: 'hevc_qsv' },
+  const h264Candidates: Array<{ name: string; label: string; hevc: string; av1: string }> = [
+    { name: 'h264_nvenc', label: 'NVIDIA NVENC', hevc: 'hevc_nvenc', av1: 'av1_nvenc' },
+    { name: 'h264_amf', label: 'AMD AMF', hevc: 'hevc_amf', av1: 'av1_amf' },
+    { name: 'h264_qsv', label: 'Intel QuickSync', hevc: 'hevc_qsv', av1: 'av1_qsv' },
   ];
 
   const detectedEncoders: string[] = [];
   let chosenH264 = 'libx264';
   let chosenHevc: string | null = null;
+  let chosenAv1: string | null = null;
   let chosenLabel = 'CPU (libx264)';
 
   for (const candidate of h264Candidates) {
@@ -67,6 +68,12 @@ export async function detectHardwareEncoders(): Promise<HardwareEncoderInfo> {
           chosenHevc = candidate.hevc;
           detectedEncoders.push(candidate.hevc);
         }
+        // AV1 hardware encoding needs recent GPUs (e.g. RTX 40, Arc, RX 7000)
+        const av1Ok = await probeEncoderWorks(ffmpegPath, candidate.av1);
+        if (av1Ok) {
+          chosenAv1 = candidate.av1;
+          detectedEncoders.push(candidate.av1);
+        }
       }
     }
   }
@@ -75,6 +82,7 @@ export async function detectHardwareEncoders(): Promise<HardwareEncoderInfo> {
     available: chosenH264 !== 'libx264',
     h264Encoder: chosenH264,
     hevcEncoder: chosenHevc,
+    av1Encoder: chosenAv1,
     label: chosenLabel,
     detectedEncoders,
   };
@@ -88,6 +96,7 @@ export function getCachedHardwareEncoderInfo(): HardwareEncoderInfo {
       available: false,
       h264Encoder: 'libx264',
       hevcEncoder: null,
+      av1Encoder: null,
       label: 'CPU (libx264)',
       detectedEncoders: [],
     }

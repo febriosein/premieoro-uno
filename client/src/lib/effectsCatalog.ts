@@ -35,6 +35,7 @@ export interface TransitionCatalogEntry {
   category: 'video' | 'audio';
   folder: string;
   defaultDuration: number;
+  description: string;
 }
 
 export const LUMETRI_LOOK_PRESETS: Record<
@@ -218,6 +219,84 @@ export const EFFECTS_CATALOG: EffectCatalogEntry[] = [
     ],
   },
 
+  {
+    type: 'brightness_contrast',
+    name: 'Brightness & Contrast',
+    category: 'video',
+    folder: 'Color Correction',
+    description: 'Quick overall brightness and contrast',
+    defaults: { brightness: 0, contrast: 0 },
+    params: [
+      { key: 'brightness', label: 'Brightness', kind: 'number', min: -100, max: 100, step: 1, keyframeable: true },
+      { key: 'contrast', label: 'Contrast', kind: 'number', min: -100, max: 100, step: 1, keyframeable: true },
+    ],
+  },
+  {
+    type: 'procamp',
+    name: 'ProcAmp',
+    category: 'video',
+    folder: 'Adjust',
+    description: 'Brightness, Contrast, Hue and Saturation like a video processing amplifier',
+    defaults: { brightness: 0, contrast: 100, hue: 0, saturation: 100 },
+    params: [
+      { key: 'brightness', label: 'Brightness', kind: 'number', min: -100, max: 100, step: 1, keyframeable: true },
+      { key: 'contrast', label: 'Contrast', kind: 'number', min: 0, max: 200, step: 1, unit: '%', keyframeable: true },
+      { key: 'hue', label: 'Hue', kind: 'number', min: -180, max: 180, step: 1, unit: '°', keyframeable: true },
+      { key: 'saturation', label: 'Saturation', kind: 'number', min: 0, max: 300, step: 1, unit: '%', keyframeable: true },
+    ],
+  },
+  {
+    type: 'black_white',
+    name: 'Black & White',
+    category: 'video',
+    folder: 'Image Control',
+    description: 'Turns the clip grayscale (luminance kept)',
+    defaults: {},
+    params: [],
+  },
+  {
+    type: 'tint',
+    name: 'Tint',
+    category: 'video',
+    folder: 'Color Correction',
+    description: 'Maps dark tones to one colour and light tones to another (duotone / sepia looks)',
+    defaults: { mapBlack: '#000000', mapWhite: '#ffd9a0', amount: 100 },
+    params: [
+      { key: 'mapBlack', label: 'Map Black To', kind: 'color' },
+      { key: 'mapWhite', label: 'Map White To', kind: 'color' },
+      { key: 'amount', label: 'Amount to Tint', kind: 'number', min: 0, max: 100, step: 1, unit: '%', keyframeable: true },
+    ],
+  },
+  {
+    type: 'invert',
+    name: 'Invert',
+    category: 'video',
+    folder: 'Channel',
+    description: 'Inverts the colours (photo negative), blended with the original',
+    defaults: { amount: 100 },
+    params: [
+      { key: 'amount', label: 'Amount', kind: 'number', min: 0, max: 100, step: 1, unit: '%', keyframeable: true },
+    ],
+  },
+  {
+    type: 'horizontal_flip',
+    name: 'Horizontal Flip',
+    category: 'video',
+    folder: 'Transform',
+    description: 'Mirrors the clip left ↔ right',
+    defaults: {},
+    params: [],
+  },
+  {
+    type: 'vertical_flip',
+    name: 'Vertical Flip',
+    category: 'video',
+    folder: 'Transform',
+    description: 'Flips the clip upside down',
+    defaults: {},
+    params: [],
+  },
+
   // ==================== AUDIO EFFECTS ====================
   {
     type: 'parametric_eq',
@@ -303,6 +382,39 @@ export const EFFECTS_CATALOG: EffectCatalogEntry[] = [
     ],
   },
   {
+    type: 'amplify',
+    name: 'Amplify',
+    category: 'audio',
+    folder: 'Amplitude & Compression',
+    description: 'Boosts or cuts the level by a fixed number of decibels',
+    defaults: { gain: 6 },
+    params: [
+      { key: 'gain', label: 'Gain', kind: 'number', min: -24, max: 24, step: 0.5, unit: 'dB' },
+    ],
+  },
+  {
+    type: 'bass',
+    name: 'Bass',
+    category: 'audio',
+    folder: 'Filter & EQ',
+    description: 'Boosts or cuts low frequencies (shelf at 100 Hz)',
+    defaults: { boost: 6 },
+    params: [
+      { key: 'boost', label: 'Boost', kind: 'number', min: -24, max: 24, step: 0.5, unit: 'dB' },
+    ],
+  },
+  {
+    type: 'treble',
+    name: 'Treble',
+    category: 'audio',
+    folder: 'Filter & EQ',
+    description: 'Boosts or cuts high frequencies (shelf at 6 kHz)',
+    defaults: { boost: 4 },
+    params: [
+      { key: 'boost', label: 'Boost', kind: 'number', min: -24, max: 24, step: 0.5, unit: 'dB' },
+    ],
+  },
+  {
     type: 'loudness_normalize',
     name: 'Loudness Normalizer',
     category: 'audio',
@@ -316,10 +428,16 @@ export const EFFECTS_CATALOG: EffectCatalogEntry[] = [
 ];
 
 export const TRANSITIONS_CATALOG: TransitionCatalogEntry[] = [
-  { type: 'cross_dissolve', name: 'Cross Dissolve', category: 'video', folder: 'Video Transitions', defaultDuration: 0.5 },
-  { type: 'dip_to_black', name: 'Dip to Black', category: 'video', folder: 'Video Transitions', defaultDuration: 0.5 },
-  { type: 'dip_to_white', name: 'Dip to White', category: 'video', folder: 'Video Transitions', defaultDuration: 0.5 },
-  { type: 'constant_power', name: 'Constant Power', category: 'audio', folder: 'Audio Transitions', defaultDuration: 0.5 },
+  { type: 'cross_dissolve', name: 'Cross Dissolve', category: 'video', folder: 'Dissolve', defaultDuration: 0.5, description: 'Fades the clip in / out through transparency' },
+  { type: 'dip_to_black', name: 'Dip to Black', category: 'video', folder: 'Dissolve', defaultDuration: 0.5, description: 'Fades to and from black' },
+  { type: 'dip_to_white', name: 'Dip to White', category: 'video', folder: 'Dissolve', defaultDuration: 0.5, description: 'Fades to and from white' },
+  { type: 'wipe', name: 'Wipe', category: 'video', folder: 'Wipe', defaultDuration: 0.6, description: 'A soft edge sweeps across from left to right' },
+  { type: 'barn_doors', name: 'Barn Doors', category: 'video', folder: 'Wipe', defaultDuration: 0.6, description: 'Opens from the centre like two doors (closes on the way out)' },
+  { type: 'iris_round', name: 'Iris Round', category: 'video', folder: 'Iris', defaultDuration: 0.7, description: 'Opens through a growing circle from the centre' },
+  { type: 'slide', name: 'Slide', category: 'video', folder: 'Slide', defaultDuration: 0.5, description: 'The clip slides in from the left (and back out)' },
+  { type: 'constant_power', name: 'Constant Power', category: 'audio', folder: 'Crossfade', defaultDuration: 0.5, description: 'Equal-power fade — smooth, no dip in loudness (default in Premiere)' },
+  { type: 'constant_gain', name: 'Constant Gain', category: 'audio', folder: 'Crossfade', defaultDuration: 0.5, description: 'Linear fade — can sound abrupt' },
+  { type: 'exponential_fade', name: 'Exponential Fade', category: 'audio', folder: 'Crossfade', defaultDuration: 0.8, description: 'Logarithmic-feeling fade, quiet for longer then rises' },
 ];
 
 export function getEffectCatalogEntry(type: AppliedEffectType): EffectCatalogEntry {
@@ -338,6 +456,23 @@ export function createEffectInstance(type: AppliedEffectType): AppliedEffectInst
     collapsed: false,
     params: { ...entry.defaults },
   };
+}
+
+/**
+ * An effect pre-loaded with a built-in look (Lumetri Color) or curve (Parametric EQ) —
+ * what the Effects panel's Presets › Lumetri Looks / EQ Presets bins apply.
+ */
+export function createBuiltInPresetInstance(kind: 'look' | 'eq', key: string): AppliedEffectInstance | null {
+  if (kind === 'look') {
+    const look = LUMETRI_LOOK_PRESETS[key];
+    if (!look || key === 'none') return null;
+    const inst = createEffectInstance('lumetri_color');
+    return { ...inst, params: { ...inst.params, ...look.patch, look: key } };
+  }
+  const eq = PARAMETRIC_EQ_PRESETS[key];
+  if (!eq || key === 'flat') return null;
+  const inst = createEffectInstance('parametric_eq');
+  return { ...inst, params: { ...inst.params, ...eq.patch, preset: key } };
 }
 
 export function createDefaultFixedVideo(): FixedVideoEffects {

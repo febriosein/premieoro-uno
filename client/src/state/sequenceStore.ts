@@ -5,6 +5,8 @@ import {
   createEffectInstance,
   getEffectCatalogEntry,
 } from '../lib/effectsCatalog';
+import { DEFAULT_ADVANCED_SETTINGS, resolveAdvancedSettings } from '../lib/exportSettings';
+import { isAudioTransition } from '../lib/transitionMath';
 import type {
   AnimatedTrackMap,
   AppliedEffectInstance,
@@ -17,6 +19,8 @@ import type {
   PropertyKeyframe,
   SequenceMarker,
   SequenceState,
+  ShapeKind,
+  ShapeStyle,
   TimelineClip,
   TrackState,
   TransitionType,
@@ -28,6 +32,41 @@ const MIN_CLIP_DUR = 0.1;
 let uidSeq = 1;
 function uid(prefix: string): string {
   return `${prefix}-${Date.now()}-${uidSeq++}`;
+}
+
+function newClipId(kind: TimelineClip['kind']): string {
+  return uid(kind === 'audio' ? 'clip-a' : kind === 'text' ? 'title' : 'clip-v');
+}
+
+/** `fx:<effectId>.<param>` animated-property keys follow their effect when it is re-id'd. */
+function remapFxPropKey(key: string, fxIdMap: Map<string, string>): string {
+  if (!key.startsWith('fx:')) return key;
+  const dot = key.indexOf('.', 3);
+  if (dot < 0) return key;
+  const mapped = fxIdMap.get(key.slice(3, dot));
+  return mapped ? `fx:${mapped}${key.slice(dot)}` : key;
+}
+
+/**
+ * Copies a clip with a fresh id, fresh applied-effect ids and fresh keyframe ids.
+ * Effect keyframes (`fx:<id>.<param>`) are re-keyed so they stay attached to the copied effects.
+ */
+export function cloneClipWithNewIds(
+  clip: TimelineClip,
+  newId: string = newClipId(clip.kind),
+  newLinkGroupId: string | null = clip.linkGroupId
+): TimelineClip {
+  const fxIdMap = new Map<string, string>();
+  const appliedEffects = (clip.appliedEffects ?? []).map((fx) => {
+    const nextId = uid(`fx-${fx.type}`);
+    fxIdMap.set(fx.id, nextId);
+    return { ...fx, id: nextId, params: { ...fx.params } };
+  });
+  const animatedProps: AnimatedTrackMap = {};
+  for (const [key, list] of Object.entries(clip.animatedProps ?? {})) {
+    animatedProps[remapFxPropKey(key, fxIdMap)] = list.map((pt) => ({ ...pt, id: uid('kf') }));
+  }
+  return { ...clip, id: newId, linkGroupId: newLinkGroupId, appliedEffects, animatedProps };
 }
 
 export function getClipDuration(clip: Pick<TimelineClip, 'sourceIn' | 'sourceOut' | 'speed'>): number {
@@ -183,6 +222,7 @@ export function createEmptySequenceState(): SequenceState {
           snapToMarkers: true,
         },
         exportRange: 'entire',
+        advanced: resolveAdvancedSettings(DEFAULT_ADVANCED_SETTINGS),
       },
       platformPresetId: null,
     },
@@ -560,28 +600,33 @@ export function opRateStretch(
   };
 }
 
-/** C — Razor Tool: splits target clip (+ linked partner) or ALL unlocked clips at cutTime */
+/**
+ * C — Razor Tool / Add Edit: splits at cutTime either the target clip(s) (+ linked partners),
+ * every unlocked clip on the given tracks (Ctrl+K on targeted tracks) or on ALL tracks (Ctrl+Shift+K).
+ */
 export function opRazorSplit(
   state: SequenceState,
   cutTime: number,
-  target: { clipId?: string; allTracks?: boolean }
+  target: { clipId?: string; clipIds?: string[]; trackIds?: string[]; allTracks?: boolean }
 ): SequenceState {
   const cut = Number(cutTime.toFixed(3));
   let candidateIds: Set<string>;
 
-  if (target.allTracks) {
+  if (target.allTracks || target.trackIds) {
+    const trackFilter = target.allTracks ? null : new Set(target.trackIds);
     candidateIds = new Set(
       state.clips
         .filter(
           (c) =>
             !isTrackLocked(state, c.trackId) &&
+            (!trackFilter || trackFilter.has(c.trackId)) &&
             cut > c.timelineStart + 0.08 &&
             cut < getClipEnd(c) - 0.08
         )
         .map((c) => c.id)
     );
-  } else if (target.clipId) {
-    candidateIds = expandWithLinkedIds(state, [target.clipId]);
+  } else if (target.clipIds || target.clipId) {
+    candidateIds = expandWithLinkedIds(state, target.clipIds ?? [target.clipId as string]);
   } else {
     return state;
   }
@@ -627,7 +672,7 @@ export function opRazorSplit(
         const l = list.filter((pt) => pt.time <= localCut);
         const r = list
           .filter((pt) => pt.time >= localCut)
-          .map((pt) => ({ ...pt, id: uid('kf'), time: Number((pt.time - localCut).toFixed(3)) }));
+          .map((pt) => ({ ...pt, time: Number((pt.time - localCut).toFixed(3)) }));
         if (l.length > 0) leftAnim[k] = l;
         if (r.length > 0) rightAnim[k] = r;
       }
@@ -642,22 +687,22 @@ export function opRazorSplit(
       transitionOut: { type: 'none', duration: 0 },
     });
 
-    nextClips.push({
-      ...clip,
-      id: uid(`${clip.id}_r`),
-      linkGroupId: rightLinkId,
-      timelineStart: cut,
-      sourceIn: sourceCut,
-      opacityKeyframes: rightOpacityKfs,
-      volumeKeyframes: rightVolKfs,
-      animatedProps: rightAnim,
-      appliedEffects: (clip.appliedEffects ?? []).map((fx) => ({
-        ...fx,
-        id: uid(`fx-${fx.type}`),
-        params: { ...fx.params },
-      })),
-      transitionIn: { type: 'none', duration: 0 },
-    });
+    // Right half gets fresh clip / effect / keyframe ids; effect keyframes stay attached to the re-id'd effects.
+    nextClips.push(
+      cloneClipWithNewIds(
+        {
+          ...clip,
+          timelineStart: cut,
+          sourceIn: sourceCut,
+          opacityKeyframes: rightOpacityKfs,
+          volumeKeyframes: rightVolKfs,
+          animatedProps: rightAnim,
+          transitionIn: { type: 'none', duration: 0 },
+        },
+        newClipId(clip.kind),
+        rightLinkId
+      )
+    );
   }
 
   return changed ? { ...state, clips: nextClips } : state;
@@ -887,6 +932,95 @@ export function opAddTitleClip(
   };
 }
 
+export function createDefaultShapeStyle(
+  shape: ShapeKind,
+  rect?: { x: number; y: number; w: number; h: number }
+): ShapeStyle {
+  return {
+    shape,
+    x: rect?.x ?? (shape === 'ellipse' ? 0.36 : 0.3),
+    y: rect?.y ?? (shape === 'ellipse' ? 0.25 : 0.3),
+    w: rect?.w ?? (shape === 'ellipse' ? 0.28 : 0.4),
+    h: rect?.h ?? (shape === 'ellipse' ? 0.5 : 0.4),
+    fillEnabled: true,
+    fillColor: '#2680eb',
+    fillOpacity: 1,
+    strokeEnabled: false,
+    strokeColor: '#ffffff',
+    strokeWidth: 8,
+    cornerRadius: 0,
+  };
+}
+
+/**
+ * Track for a new graphic, as Premiere does it: the lowest unlocked video track above every clip
+ * that overlaps [start, end) and is itself free there; otherwise the top unlocked video track.
+ */
+export function pickGraphicTrack(state: SequenceState, start: number, end: number): string {
+  const bottomUp = state.tracks.filter((t) => t.kind === 'video').reverse();
+  const busy = (trackId: string) =>
+    state.clips.some(
+      (c) => c.trackId === trackId && c.timelineStart < end - 0.002 && getClipEnd(c) > start + 0.002
+    );
+  let highestBusy = -1;
+  bottomUp.forEach((t, i) => {
+    if (busy(t.id)) highestBusy = i;
+  });
+  for (let i = highestBusy + 1; i < bottomUp.length; i += 1) {
+    if (!bottomUp[i].locked) return bottomUp[i].id;
+  }
+  const free = bottomUp.find((t) => !t.locked && !busy(t.id));
+  if (free) return free.id;
+  return [...bottomUp].reverse().find((t) => !t.locked)?.id ?? 'V2';
+}
+
+/** Rectangle / Ellipse tool: adds a shape graphic clip (overwrites whatever it lands on). */
+export function opAddShapeClip(
+  state: SequenceState,
+  startTime: number,
+  shape: ShapeKind,
+  opts: {
+    rect?: { x: number; y: number; w: number; h: number };
+    durationSec?: number;
+    trackId?: string;
+    id?: string;
+  } = {}
+): { state: SequenceState; clipId: string } {
+  const id = opts.id ?? uid('shape');
+  const duration = Math.max(0.2, opts.durationSec ?? 5);
+  const start = Number(Math.max(0, startTime).toFixed(3));
+  const trackId = opts.trackId ?? pickGraphicTrack(state, start, start + duration);
+  const clip: TimelineClip = {
+    id,
+    name: shape === 'ellipse' ? 'Ellipse' : 'Rectangle',
+    kind: 'text',
+    trackId,
+    mediaJobId: null,
+    mediaDuration: 3600,
+    linkGroupId: null,
+    timelineStart: start,
+    sourceIn: 0,
+    sourceOut: duration,
+    speed: 1,
+    opacity: 100,
+    opacityKeyframes: [],
+    volumeDb: 0,
+    volumeKeyframes: [],
+    transform: { scale: 100, posX: 0, posY: 0, rotate: 0, flipH: false, flipV: false },
+    transitionIn: { type: 'none', duration: 0 },
+    transitionOut: { type: 'none', duration: 0 },
+    labelColor: 'mango',
+    disabled: false,
+    fixedVideo: createDefaultFixedVideo(),
+    fixedAudio: createDefaultFixedAudio(),
+    animatedProps: {},
+    appliedEffects: [],
+    shapeStyle: createDefaultShapeStyle(shape, opts.rect),
+  };
+  const placed = { ...state, clips: [...state.clips, clip] };
+  return { clipId: id, state: opOverwriteClips(placed, [id]) };
+}
+
 /** Delete (Lift) or Ripple Delete (Shift+Delete) */
 export function opDeleteClips(
   state: SequenceState,
@@ -944,6 +1078,389 @@ export function opRippleDeleteGap(
   };
 }
 
+/* ==================== PREMIERE EDIT ENGINE ====================
+ * Overwrite (default drag/drop/paste/nudge), Insert (Ctrl+drag), Duplicate (Alt+drag),
+ * Lift / Extract (; and '), Ripple Trim to Playhead (Q / W) and edit-point navigation.
+ */
+
+/** Pieces shorter than this (≈1 frame at 50 fps) left over by an edit are dropped, not kept as flash frames. */
+const EDIT_SLIVER = 0.02;
+const EDIT_EPS = 0.002;
+
+function round3(n: number): number {
+  return Number(n.toFixed(3));
+}
+
+/** The part of `clip` that covers timeline range [from, to] (clamped to the clip itself). */
+function sliceClipToRange(clip: TimelineClip, from: number, to: number): TimelineClip {
+  const start = clip.timelineStart;
+  const end = getClipEnd(clip);
+  const a = Math.max(start, from);
+  const b = Math.min(end, to);
+  const localA = round3(a - start);
+  const localB = round3(b - start);
+  const speed = clip.speed || 1;
+  const keep = <T extends { time: number }>(list: T[] | undefined): T[] =>
+    (list ?? [])
+      .filter((k) => k.time >= localA - 0.001 && k.time <= localB + 0.001)
+      .map((k) => ({ ...k, time: round3(Math.max(0, k.time - localA)) }));
+  const animatedProps: AnimatedTrackMap = {};
+  for (const [key, list] of Object.entries(clip.animatedProps ?? {})) {
+    const kept = keep(list);
+    if (kept.length > 0) animatedProps[key] = kept;
+  }
+  return {
+    ...clip,
+    timelineStart: round3(a),
+    sourceIn: round3(clip.sourceIn + localA * speed),
+    sourceOut: round3(clip.sourceIn + localB * speed),
+    opacityKeyframes: keep(clip.opacityKeyframes),
+    volumeKeyframes: keep(clip.volumeKeyframes),
+    animatedProps,
+    transitionIn: a > start + EDIT_EPS ? { type: 'none', duration: 0 } : clip.transitionIn,
+    transitionOut: b < end - EDIT_EPS ? { type: 'none', duration: 0 } : clip.transitionOut,
+  };
+}
+
+function remapLinkGroup(linkRemap: Map<string, string>, linkGroupId: string | null): string | null {
+  if (!linkGroupId) return null;
+  const next = linkRemap.get(linkGroupId) ?? uid('link');
+  linkRemap.set(linkGroupId, next);
+  return next;
+}
+
+/**
+ * Cuts timeline range [from, to] out of every clip `isAffected` accepts. A clip spanning the whole
+ * range is split in two (pieces of one linked clip cut by the same edit stay linked together).
+ * With `ripple`, everything after the range on those tracks closes the gap.
+ */
+function removeTimelineRange(
+  clips: TimelineClip[],
+  from: number,
+  to: number,
+  isAffected: (c: TimelineClip) => boolean,
+  linkRemap: Map<string, string>,
+  ripple: boolean
+): { clips: TimelineClip[]; changed: boolean } {
+  const gap = to - from;
+  const out: TimelineClip[] = [];
+  let changed = false;
+
+  for (const c of clips) {
+    if (!isAffected(c)) {
+      out.push(c);
+      continue;
+    }
+    const cs = c.timelineStart;
+    const ce = getClipEnd(c);
+    if (ce <= from + EDIT_EPS) {
+      out.push(c);
+      continue;
+    }
+    if (cs >= to - EDIT_EPS) {
+      if (ripple) {
+        out.push({ ...c, timelineStart: round3(Math.max(0, cs - gap)) });
+        changed = true;
+      } else {
+        out.push(c);
+      }
+      continue;
+    }
+
+    changed = true;
+    const keepLeft = from - cs > EDIT_SLIVER;
+    const keepRight = ce - to > EDIT_SLIVER;
+    if (keepLeft) out.push(sliceClipToRange(c, cs, from));
+    if (keepRight) {
+      let right = sliceClipToRange(c, to, ce);
+      if (keepLeft) {
+        right = cloneClipWithNewIds(right, newClipId(c.kind), remapLinkGroup(linkRemap, c.linkGroupId));
+      }
+      if (ripple) right = { ...right, timelineStart: round3(Math.max(0, right.timelineStart - gap)) };
+      out.push(right);
+    }
+  }
+
+  return { clips: out, changed };
+}
+
+/**
+ * Overwrite edit (Premiere's default when you drop, paste or nudge clips): the given clips and their
+ * linked partners cut away whatever lies underneath them on their own tracks, so clips never stack.
+ */
+export function opOverwriteClips(state: SequenceState, clipIds: string[]): SequenceState {
+  const ids = expandWithLinkedIds(state, clipIds);
+  if (ids.size === 0) return state;
+  const movers = state.clips.filter((c) => ids.has(c.id));
+  const linkRemap = new Map<string, string>();
+  let clips = state.clips;
+  let changed = false;
+
+  for (const m of movers) {
+    const res = removeTimelineRange(
+      clips,
+      m.timelineStart,
+      getClipEnd(m),
+      (c) => c.trackId === m.trackId && !ids.has(c.id),
+      linkRemap,
+      false
+    );
+    if (res.changed) {
+      clips = res.clips;
+      changed = true;
+    }
+  }
+
+  return changed ? { ...state, clips } : state;
+}
+
+/**
+ * Insert edit (Ctrl+drag): everything at or after the clips' start is pushed right by their total
+ * length on their own tracks and on every sync-locked track; a clip under the insert point is split.
+ */
+export function opInsertClips(state: SequenceState, clipIds: string[]): SequenceState {
+  const ids = expandWithLinkedIds(state, clipIds);
+  if (ids.size === 0) return state;
+  const movers = state.clips.filter((c) => ids.has(c.id));
+  const insertAt = Math.min(...movers.map((c) => c.timelineStart));
+  const shift = round3(Math.max(...movers.map((c) => getClipEnd(c))) - insertAt);
+  if (shift <= EDIT_EPS) return state;
+
+  const moverTracks = new Set(movers.map((c) => c.trackId));
+  const affected = new Set(
+    state.tracks
+      .filter((t) => !t.locked && (t.syncLock || moverTracks.has(t.id)))
+      .map((t) => t.id)
+  );
+  const linkRemap = new Map<string, string>();
+  const out: TimelineClip[] = [];
+  let changed = false;
+
+  for (const c of state.clips) {
+    if (ids.has(c.id) || !affected.has(c.trackId)) {
+      out.push(c);
+      continue;
+    }
+    const cs = c.timelineStart;
+    const ce = getClipEnd(c);
+    if (ce <= insertAt + EDIT_SLIVER) {
+      out.push(c);
+      continue;
+    }
+    changed = true;
+    if (cs >= insertAt - EDIT_SLIVER) {
+      out.push({ ...c, timelineStart: round3(cs + shift) });
+      continue;
+    }
+    out.push(sliceClipToRange(c, cs, insertAt));
+    const right = cloneClipWithNewIds(
+      sliceClipToRange(c, insertAt, ce),
+      newClipId(c.kind),
+      remapLinkGroup(linkRemap, c.linkGroupId)
+    );
+    out.push({ ...right, timelineStart: round3(right.timelineStart + shift) });
+  }
+
+  return changed ? { ...state, clips: out } : state;
+}
+
+/**
+ * Alt+drag duplicate: copies of the clips (plus linked partners) offset by `deltaTime`, originals untouched.
+ * `idMap` (original id → copy id) keeps the copies' ids stable across the pointer moves of one drag.
+ */
+export function opDuplicateClips(
+  state: SequenceState,
+  clipIds: string[],
+  deltaTime: number,
+  idMap: Map<string, string>,
+  trackOverrides?: Record<string, string>
+): SequenceState {
+  const ids = expandWithLinkedIds(state, clipIds);
+  if (ids.size === 0) return state;
+  const sources = state.clips.filter((c) => ids.has(c.id));
+  const minStart = Math.min(...sources.map((c) => c.timelineStart));
+  const delta = Math.max(-minStart, deltaTime);
+
+  const copies = sources.map((c) => {
+    let copyId = idMap.get(c.id);
+    if (!copyId) {
+      copyId = newClipId(c.kind);
+      idMap.set(c.id, copyId);
+    }
+    let link: string | null = null;
+    if (c.linkGroupId) {
+      const key = `link:${c.linkGroupId}`;
+      link = idMap.get(key) ?? uid('link');
+      idMap.set(key, link);
+    }
+    return {
+      ...cloneClipWithNewIds(c, copyId, link),
+      trackId: trackOverrides?.[c.id] ?? c.trackId,
+      timelineStart: round3(Math.max(0, c.timelineStart + delta)),
+    };
+  });
+
+  return { ...state, clips: [...state.clips, ...copies] };
+}
+
+/** Alt+← / Alt+→ — nudge clips by `deltaSec` (one frame), overwriting what they land on. */
+export function opNudgeClips(state: SequenceState, clipIds: string[], deltaSec: number): SequenceState {
+  const ids = expandWithLinkedIds(state, clipIds);
+  if (ids.size === 0) return state;
+  const minStart = Math.min(...state.clips.filter((c) => ids.has(c.id)).map((c) => c.timelineStart));
+  const delta = Math.max(-minStart, deltaSec);
+  if (Math.abs(delta) < 0.0005) return state;
+  return opOverwriteClips(opMoveClips(state, clipIds, delta), clipIds);
+}
+
+/** Tracks the targeted-track commands act on: the targeted ones, or every unlocked track when none is. */
+export function getTargetTrackIds(state: SequenceState): string[] {
+  const usable = state.tracks.filter((t) => !t.locked && t.kind !== 'captions');
+  const targeted = usable.filter((t) => t.targeted);
+  return (targeted.length > 0 ? targeted : usable).map((t) => t.id);
+}
+
+/** Clips under `time` (optionally only on the given tracks). */
+export function getClipsAtTime(
+  state: SequenceState,
+  time: number,
+  trackIds?: Iterable<string> | null
+): TimelineClip[] {
+  const filter = trackIds ? new Set(trackIds) : null;
+  return state.clips.filter(
+    (c) =>
+      (!filter || filter.has(c.trackId)) &&
+      time >= c.timelineStart - EDIT_EPS &&
+      time < getClipEnd(c) - EDIT_EPS
+  );
+}
+
+/** Sorted, de-duplicated clip boundaries (plus 0) on the given tracks — all tracks when omitted. */
+export function getEditPoints(state: SequenceState, trackIds?: Iterable<string> | null): number[] {
+  const filter = trackIds ? new Set(trackIds) : null;
+  const points = new Set<number>([0]);
+  for (const c of state.clips) {
+    if (filter && !filter.has(c.trackId)) continue;
+    points.add(round3(c.timelineStart));
+    points.add(round3(getClipEnd(c)));
+  }
+  return [...points].sort((a, b) => a - b);
+}
+
+/** ↑ / ↓ — previous / next edit point from `time`, or null when there is none. */
+export function findAdjacentEditPoint(
+  state: SequenceState,
+  time: number,
+  direction: 'previous' | 'next',
+  trackIds?: Iterable<string> | null
+): number | null {
+  const points = getEditPoints(state, trackIds);
+  if (direction === 'next') return points.find((p) => p > time + 0.01) ?? null;
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    if (points[i] < time - 0.01) return points[i];
+  }
+  return null;
+}
+
+/**
+ * ; Lift / ' Extract — removes [from, to] from the given tracks. Extract (ripple) also cuts the
+ * range out of every sync-locked track and closes the gap, so nothing drifts out of sync.
+ */
+export function opLiftExtractRange(
+  state: SequenceState,
+  from: number,
+  to: number,
+  opts: { ripple: boolean; trackIds: string[] }
+): SequenceState {
+  const a = round3(Math.max(0, Math.min(from, to)));
+  const b = round3(Math.max(from, to));
+  if (b - a < EDIT_SLIVER) return state;
+
+  const unlocked = new Set(state.tracks.filter((t) => !t.locked).map((t) => t.id));
+  const affected = new Set(opts.trackIds.filter((id) => unlocked.has(id)));
+  if (opts.ripple) {
+    for (const t of state.tracks) {
+      if (!t.locked && t.syncLock && t.kind !== 'captions') affected.add(t.id);
+    }
+  }
+  if (affected.size === 0) return state;
+
+  const res = removeTimelineRange(
+    state.clips,
+    a,
+    b,
+    (c) => affected.has(c.trackId),
+    new Map(),
+    opts.ripple
+  );
+  return res.changed ? { ...state, clips: res.clips } : state;
+}
+
+/**
+ * Q / W — Ripple Trim Previous / Next Edit to Playhead on the target tracks.
+ * Returns the edited sequence and where the playhead belongs afterwards.
+ */
+export function opRippleTrimToPlayhead(
+  state: SequenceState,
+  time: number,
+  which: 'previous' | 'next',
+  trackIds: string[]
+): { state: SequenceState; playhead: number } {
+  const under = getClipsAtTime(state, time, trackIds).filter((c) => !isTrackLocked(state, c.trackId));
+  if (under.length === 0) return { state, playhead: time };
+
+  if (which === 'previous') {
+    const edit = Math.max(...under.map((c) => c.timelineStart));
+    if (time - edit < EDIT_SLIVER) return { state, playhead: time };
+    return {
+      state: opLiftExtractRange(state, edit, time, { ripple: true, trackIds }),
+      playhead: round3(edit),
+    };
+  }
+
+  const edit = Math.min(...under.map((c) => getClipEnd(c)));
+  if (edit - time < EDIT_SLIVER) return { state, playhead: time };
+  return {
+    state: opLiftExtractRange(state, time, edit, { ripple: true, trackIds }),
+    playhead: round3(time),
+  };
+}
+
+/** X — Mark Clip: In/Out around the clip(s) under the playhead on the target tracks. */
+export function getMarkClipRange(
+  state: SequenceState,
+  time: number,
+  trackIds: string[]
+): { in: number; out: number } | null {
+  let under = getClipsAtTime(state, time, trackIds);
+  if (under.length === 0) under = getClipsAtTime(state, time);
+  if (under.length === 0) return null;
+  return {
+    in: round3(Math.min(...under.map((c) => c.timelineStart))),
+    out: round3(Math.max(...under.map((c) => getClipEnd(c)))),
+  };
+}
+
+/** Shift+= / Shift+- — expand or minimize every track's height. */
+export function opSetAllTrackHeights(state: SequenceState, mode: 'expand' | 'minimize' | 'reset'): SequenceState {
+  const defaults = new Map(createDefaultTracks().map((t) => [t.id, t.height]));
+  return {
+    ...state,
+    tracks: state.tracks.map((t) => {
+      if (t.kind === 'captions') return t;
+      const height =
+        mode === 'expand'
+          ? t.kind === 'audio'
+            ? 72
+            : 64
+          : mode === 'minimize'
+          ? 26
+          : defaults.get(t.id) ?? (t.kind === 'audio' ? 40 : 44);
+      return t.height === height ? t : { ...t, height };
+    }),
+  };
+}
+
 export function opToggleLinkClips(state: SequenceState, clipIds: string[]): SequenceState {
   const selected = state.clips.filter((c) => clipIds.includes(c.id));
   const anyLinked = selected.some((c) => c.linkGroupId !== null);
@@ -981,6 +1498,8 @@ export function opApplyTransition(
     ...state,
     clips: state.clips.map((c) => {
       if (!idSet.has(c.id)) return c;
+      // An audio crossfade means nothing on a picture; video types on audio still fade the sound.
+      if (isAudioTransition(type) && c.kind !== 'audio') return c;
       const maxTrans = Math.min(duration, getClipDuration(c) / 2);
       const trans = { type, duration: Number(maxTrans.toFixed(2)) };
       return {
@@ -1512,6 +2031,35 @@ export function opReorderAppliedEffect(
   };
 }
 
+/**
+ * Final index for an effect dragged from `from` and dropped before (or after) the effect at `overIndex`
+ * — the index opReorderAppliedEffect expects.
+ */
+export function reorderTargetIndex(from: number, overIndex: number, placeAfter: boolean): number {
+  let to = overIndex + (placeAfter ? 1 : 0);
+  if (from < to) to -= 1;
+  return to;
+}
+
+/** Collapse or expand every applied effect of a clip (Effect Controls "Collapse all"). */
+export function opSetAppliedEffectsCollapsed(
+  state: SequenceState,
+  clipId: string,
+  collapsed: boolean
+): SequenceState {
+  return {
+    ...state,
+    clips: state.clips.map((c) =>
+      c.id !== clipId || !c.appliedEffects?.length
+        ? c
+        : {
+            ...c,
+            appliedEffects: c.appliedEffects.map((f) => (f.collapsed === collapsed ? f : { ...f, collapsed })),
+          }
+    ),
+  };
+}
+
 export function opDuplicateAppliedEffect(
   state: SequenceState,
   clipId: string,
@@ -1752,10 +2300,39 @@ export function applyPlatformPresetToSequence(
   };
 }
 
-interface SequenceHistory {
+export interface SequenceHistory {
   past: SequenceState[];
   present: SequenceState;
   future: SequenceState[];
+  /**
+   * State before the first un-committed (silent) live update — e.g. while a value is being
+   * scrubbed. The next commit records this as the undo step, so Ctrl+Z reverts the whole drag.
+   */
+  silentBase?: SequenceState | null;
+}
+
+/** History step for a commit (pure — React may call state updaters twice). */
+export function historyCommit(
+  h: SequenceHistory,
+  updater: (prev: SequenceState) => SequenceState,
+  maxHistory = MAX_HISTORY
+): SequenceHistory {
+  const next = updater(h.present);
+  const base = h.silentBase ?? h.present;
+  if (next === base) {
+    return next === h.present && !h.silentBase ? h : { ...h, present: next, silentBase: null };
+  }
+  return { past: [...h.past, base].slice(-maxHistory), present: next, future: [], silentBase: null };
+}
+
+/** Live update that is not an undo step of its own (it joins the next commit). */
+export function historyReplaceSilent(
+  h: SequenceHistory,
+  updater: (prev: SequenceState) => SequenceState
+): SequenceHistory {
+  const next = updater(h.present);
+  if (next === h.present) return h;
+  return { ...h, present: next, silentBase: h.silentBase ?? h.present };
 }
 
 /**
@@ -1775,19 +2352,11 @@ export function useSequenceStore() {
   }, []);
 
   const commit = useCallback((updater: (prev: SequenceState) => SequenceState) => {
-    setHistory((h) => {
-      const next = updater(h.present);
-      if (next === h.present) return h;
-      return {
-        past: [...h.past, h.present].slice(-MAX_HISTORY),
-        present: next,
-        future: [],
-      };
-    });
+    setHistory((h) => historyCommit(h, updater));
   }, []);
 
   const replaceSilent = useCallback((updater: (prev: SequenceState) => SequenceState) => {
-    setHistory((h) => ({ ...h, present: updater(h.present) }));
+    setHistory((h) => historyReplaceSilent(h, updater));
   }, []);
 
   const undo = useCallback(() => {
@@ -1798,6 +2367,7 @@ export function useSequenceStore() {
         past: h.past.slice(0, -1),
         present: previous,
         future: [h.present, ...h.future].slice(0, MAX_HISTORY),
+        silentBase: null,
       };
     });
   }, []);
@@ -1810,6 +2380,7 @@ export function useSequenceStore() {
         past: [...h.past, h.present].slice(-MAX_HISTORY),
         present: next,
         future: h.future.slice(1),
+        silentBase: null,
       };
     });
   }, []);
@@ -1824,7 +2395,7 @@ export function useSequenceStore() {
   );
 
   const pasteClipsAt = useCallback(
-    (playheadTime: number): string[] => {
+    (playheadTime: number, mode: 'overwrite' | 'insert' = 'overwrite'): string[] => {
       if (clipboard.length === 0) return [];
       const minStart = Math.min(...clipboard.map((c) => c.timelineStart));
       const ts = Date.now();
@@ -1839,15 +2410,21 @@ export function useSequenceStore() {
           newLink = linkMap.get(c.linkGroupId) ?? `link-p-${ts}-${idx}`;
           linkMap.set(c.linkGroupId, newLink);
         }
-        return {
-          ...c,
-          id: newId,
-          linkGroupId: newLink,
-          timelineStart: Number(Math.max(0, playheadTime + (c.timelineStart - minStart)).toFixed(3)),
-        };
+        return cloneClipWithNewIds(
+          {
+            ...c,
+            timelineStart: Number(Math.max(0, playheadTime + (c.timelineStart - minStart)).toFixed(3)),
+          },
+          newId,
+          newLink
+        );
       });
 
-      commit((prev) => ({ ...prev, clips: [...prev.clips, ...clones] }));
+      // Like Premiere: Ctrl+V overwrites what is underneath, Ctrl+Shift+V inserts and pushes clips right.
+      commit((prev) => {
+        const placed = { ...prev, clips: [...prev.clips, ...clones] };
+        return mode === 'insert' ? opInsertClips(placed, newIds) : opOverwriteClips(placed, newIds);
+      });
       return newIds;
     },
     [clipboard, commit]

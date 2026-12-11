@@ -5,8 +5,10 @@ import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import { exportRouter } from './routes/exportRoutes.js';
 import { TMP_JOBS_DIR, videoRouter } from './routes/videoRoutes.js';
 import { detectHardwareEncoders } from './services/encoderDetect.js';
+import { exportManager, TMP_EXPORTS_DIR } from './services/exportManager.js';
 import { jobManager } from './services/jobManager.js';
 import { safeRemoveDir } from './utils/fileCleanup.js';
 
@@ -19,7 +21,12 @@ async function bootstrap() {
   // Clean orphaned temp jobs from prior runs
   await safeRemoveDir(TMP_JOBS_DIR);
   await fsp.mkdir(TMP_JOBS_DIR, { recursive: true });
+  await safeRemoveDir(TMP_EXPORTS_DIR);
+  await fsp.mkdir(TMP_EXPORTS_DIR, { recursive: true });
+  // Never TTL-delete source media that a queued/rendering export still needs
+  jobManager.setInUseChecker((jobId) => exportManager.isMediaInUse(jobId));
   jobManager.startCleanupLoop();
+  exportManager.startCleanupLoop();
 
   // Detect usable GPU encoders once at startup
   const hwInfo = await detectHardwareEncoders();
@@ -33,6 +40,7 @@ async function bootstrap() {
   app.use(cors());
   app.use(express.json({ limit: '5mb' }));
 
+  app.use('/api', exportRouter);
   app.use('/api', videoRouter);
 
   // Serve built client assets when running in production (`npm start`)

@@ -1,4 +1,5 @@
 import type {
+  AdvancedExportSettings,
   AudioConfig,
   CropConfig,
   ExportFormat,
@@ -21,6 +22,8 @@ export type PremiereToolId =
   | 'slip' // Y
   | 'slide' // U
   | 'pen' // P
+  | 'rectangle' // Pen group: Rectangle (draws a shape graphic)
+  | 'ellipse' // Pen group: Ellipse (draws a shape graphic)
   | 'hand' // H
   | 'zoom' // Z
   | 'type'; // T
@@ -43,7 +46,13 @@ export type TransitionType =
   | 'cross_dissolve'
   | 'dip_to_black'
   | 'dip_to_white'
-  | 'constant_power';
+  | 'wipe'
+  | 'iris_round'
+  | 'barn_doors'
+  | 'slide'
+  | 'constant_power'
+  | 'constant_gain'
+  | 'exponential_fade';
 
 export interface ClipTransition {
   type: TransitionType;
@@ -135,13 +144,23 @@ export type AppliedEffectType =
   | 'drop_shadow'
   | 'film_grain'
   | 'warp_stabilizer'
+  | 'brightness_contrast'
+  | 'procamp'
+  | 'black_white'
+  | 'tint'
+  | 'invert'
+  | 'horizontal_flip'
+  | 'vertical_flip'
   | 'parametric_eq'
   | 'compressor'
   | 'lowpass_filter'
   | 'highpass_filter'
   | 'denoise_fft'
   | 'studio_echo'
-  | 'loudness_normalize';
+  | 'loudness_normalize'
+  | 'amplify'
+  | 'bass'
+  | 'treble';
 
 export interface AppliedEffectInstance {
   id: string;
@@ -211,6 +230,28 @@ export interface TitleClipStyle {
   boxPadding?: number; // 2..36 px
 }
 
+export type ShapeKind = 'rectangle' | 'ellipse';
+
+/** A Rectangle / Ellipse graphic (Pen-group shape tools). */
+export interface ShapeStyle {
+  shape: ShapeKind;
+  /** Bounding box as a fraction of the frame; x / y = top-left corner. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fillEnabled: boolean;
+  fillColor: string;
+  /** 0..1 */
+  fillOpacity: number;
+  strokeEnabled: boolean;
+  strokeColor: string;
+  /** Inner stroke width in pixels at 1080p. */
+  strokeWidth: number;
+  /** Rectangle corner radius in pixels at 1080p. */
+  cornerRadius: number;
+}
+
 export interface TimelineClip {
   id: string;
   name: string;
@@ -241,6 +282,8 @@ export interface TimelineClip {
   labelColor: ClipLabelColor;
   disabled: boolean;
   titleStyle?: TitleClipStyle;
+  /** Graphic clips (kind 'text') drawn with the Rectangle / Ellipse tools */
+  shapeStyle?: ShapeStyle;
   /** Adobe Premiere Pro Effect Controls full state */
   fixedVideo?: FixedVideoEffects;
   fixedAudio?: FixedAudioEffects;
@@ -289,6 +332,8 @@ export interface SequenceSettings {
     useGpu: boolean;
     split: SplitConfig;
     exportRange: 'entire' | 'in_out';
+    /** Advanced encoder settings (always fully populated in the client state). */
+    advanced: AdvancedExportSettings;
   };
   platformPresetId?: string | null;
 }

@@ -10,6 +10,7 @@ import type {
   VideoMetadata,
 } from '../types.js';
 import { normalizeToEdl } from './edlNormalizer.js';
+import { resolveAdvancedSettings } from './exportEncoder.js';
 
 const PRESET_SHORT_SIDE: Record<Exclude<ResolutionPreset, 'original' | 'custom'>, number> = {
   '2160p': 2160,
@@ -28,7 +29,28 @@ const ASPECT_RATIO_VALUES: Partial<Record<AspectPreset, number>> = {
   '4:5': 4 / 5,
 };
 
-const AUDIO_ONLY_FORMATS = new Set<ExportFormat>(['mp3', 'm4a', 'opus']);
+const AUDIO_ONLY_FORMATS = new Set<ExportFormat>(['mp3', 'm4a', 'opus', 'wav', 'flac']);
+
+/** Approximate ProRes 422 family data rates (Mbps) at 1920×1080 29.97 fps. */
+const PRORES_MBPS_1080P30: Record<string, number> = {
+  proxy: 45,
+  lt: 102,
+  standard: 147,
+  hq: 220,
+  '4444': 330,
+};
+
+/** Relative compression efficiency vs. H.264 used for quality tiers. */
+function codecEfficiencyFor(format: ExportFormat): number {
+  if (format === 'av1') return 1.45;
+  if (format === 'hevc' || format === 'webm') return 1.3;
+  return 1.0;
+}
+
+/** Uncompressed 16-bit PCM bitrate in kbps. */
+export function pcmBitrateKbps(sampleRate: number, channels: number): number {
+  return Math.round((sampleRate * channels * 16) / 1000);
+}
 const ANIMATED_IMAGE_FORMATS = new Set<ExportFormat>(['gif', 'webp']);
 
 export function isAudioOnlyFormat(format: ExportFormat): boolean {
@@ -178,6 +200,10 @@ export function resolveEffectiveSourceDimensions(
 
 function parseExplicitAudioKbps(audioMode: AudioMode): number {
   switch (audioMode) {
+    case '320k':
+      return 320;
+    case '256k':
+      return 256;
     case '192k':
       return 192;
     case '128k':
@@ -322,8 +348,9 @@ export function calculateBitratePlan(
   }
 
   const format = edl.output.format;
+  const adv = resolveAdvancedSettings(edl.output.advanced);
 
-  // Audio-only exports (MP3, M4A, Opus)
+  // Audio-only exports (MP3, M4A, Opus, WAV, FLAC)
   if (isAudioOnlyFormat(format)) {
     if (!metadata.hasAudio) {
       return {
@@ -346,26 +373,36 @@ export function calculateBitratePlan(
       };
     }
 
-    const audioBitrateKbps =
-      edl.audio.mode === 'mute' ? 128 : parseExplicitAudioKbps(edl.audio.mode);
-    const estBytes = Math.round((audioBitrateKbps * 1000 * outputDuration) / 8 + 8192);
+    const lossless = format === 'wav' || format === 'flac';
+    const pcmKbps = pcmBitrateKbps(adv.audioSampleRate, adv.audioChannels);
+    let audioBitrateKbps = lossless
+      ? pcmKbps
+      : edl.audio.mode === 'mute' || edl.audio.mode === 'auto'
+      ? 128
+      : parseExplicitAudioKbps(edl.audio.mode);
+    if (format === 'mp3') audioBitrateKbps = Math.min(320, audioBitrateKbps);
+    // FLAC typically lands around 55-65% of raw PCM
+    const effectiveKbps = format === 'flac' ? Math.round(pcmKbps * 0.6) : audioBitrateKbps;
+    const estBytes = Math.round((effectiveKbps * 1000 * outputDuration) / 8 + 8192);
 
     return {
       trimmedDuration,
       outputDuration,
       outputWidth: 0,
       outputHeight: 0,
-      totalBitrateKbps: audioBitrateKbps,
+      totalBitrateKbps: effectiveKbps,
       videoBitrateKbps: null,
       audioBitrateKbps,
       includeAudio: true,
       twoPass: false,
       crf: null,
       estimatedOutputBytes: estBytes,
-      qualityTier: audioBitrateKbps >= 128 ? 'high' : 'balanced',
+      qualityTier: lossless || audioBitrateKbps >= 128 ? 'high' : 'balanced',
       recommendation: null,
       warnings,
       feasible: true,
+      rateControl: lossless ? 'lossless' : 'none',
+      maxBitrateKbps: null,
     };
   }
 
@@ -398,10 +435,46 @@ export function calculateBitratePlan(
       recommendation: null,
       warnings,
       feasible: true,
+      rateControl: 'none',
+      maxBitrateKbps: null,
     };
   }
 
-  // CRF video export (mp4, hevc, webm)
+  const fpsForRate = Math.max(1, Math.min(120, edl.effects.fps ?? metadata.fps ?? 30));
+
+  // Apple ProRes (MOV, intra-frame, fixed data rate per profile + PCM audio)
+  if (format === 'prores') {
+    const includeAudio = metadata.hasAudio && edl.audio.mode !== 'mute';
+    const audioBitrateKbps = includeAudio ? pcmBitrateKbps(adv.audioSampleRate, adv.audioChannels) : 0;
+    const pixelFactor = (dim.width * dim.height * fpsForRate) / (1920 * 1080 * 29.97);
+    const videoKbps = Math.round(
+      (PRORES_MBPS_1080P30[adv.proresProfile] ?? 220) * 1000 * Math.max(0.05, pixelFactor)
+    );
+    if (edl.output.split.enabled && edl.output.split.mode === 'size') {
+      warnings.push('ProRes memakai data rate tetap; pecah berdasarkan ukuran hanya perkiraan.');
+    }
+    return {
+      trimmedDuration,
+      outputDuration,
+      outputWidth: dim.width,
+      outputHeight: dim.height,
+      totalBitrateKbps: videoKbps + audioBitrateKbps,
+      videoBitrateKbps: null,
+      audioBitrateKbps,
+      includeAudio,
+      twoPass: false,
+      crf: null,
+      estimatedOutputBytes: Math.round(((videoKbps + audioBitrateKbps) * 1000 * outputDuration) / 8),
+      qualityTier: 'high',
+      recommendation: null,
+      warnings,
+      feasible: true,
+      rateControl: 'intra',
+      maxBitrateKbps: null,
+    };
+  }
+
+  // CRF video export (mp4, hevc, av1, webm)
   if (edl.output.sizeMode === 'crf') {
     const crf = Math.min(40, Math.max(14, Math.round(edl.output.crf ?? 23)));
     const includeAudio = metadata.hasAudio && edl.audio.mode !== 'mute';
@@ -423,6 +496,65 @@ export function calculateBitratePlan(
       recommendation: null,
       warnings,
       feasible: true,
+      rateControl: 'crf',
+      maxBitrateKbps: null,
+    };
+  }
+
+  // Explicit bitrate export (CBR / VBR 1-pass / VBR 2-pass)
+  if (edl.output.sizeMode === 'bitrate') {
+    const includeAudio = metadata.hasAudio && edl.audio.mode !== 'mute';
+    const audioBitrateKbps = includeAudio ? parseExplicitAudioKbps(edl.audio.mode) : 0;
+    const videoBitrateKbps = adv.targetBitrateKbps;
+    const rate = adv.bitrateEncoding;
+    const maxBitrateKbps =
+      rate === 'cbr'
+        ? videoBitrateKbps
+        : adv.maxBitrateKbps && adv.maxBitrateKbps >= videoBitrateKbps
+        ? adv.maxBitrateKbps
+        : null;
+    if (adv.maxBitrateKbps && adv.maxBitrateKbps < videoBitrateKbps && rate !== 'cbr') {
+      warnings.push('Bitrate maksimum lebih kecil dari target; batas puncak diabaikan.');
+    }
+
+    const efficiency = codecEfficiencyFor(format);
+    const pixelRatio720p = (dim.width * dim.height) / (1280 * 720);
+    const normalizedKbps = (videoBitrateKbps * efficiency) / Math.max(pixelRatio720p, 0.15);
+    const qualityTier: BitratePlan['qualityTier'] =
+      normalizedKbps >= 1800
+        ? 'high'
+        : normalizedKbps >= 700
+        ? 'balanced'
+        : normalizedKbps >= 250
+        ? 'compressed'
+        : 'critical';
+    if (qualityTier === 'critical') {
+      warnings.push(
+        `Bitrate ${videoBitrateKbps} kbps sangat rendah untuk ${dim.width}×${dim.height}; naikkan bitrate atau turunkan resolusi.`
+      );
+    }
+
+    const overhead = 24 * 1024;
+    return {
+      trimmedDuration,
+      outputDuration,
+      outputWidth: dim.width,
+      outputHeight: dim.height,
+      totalBitrateKbps: videoBitrateKbps + audioBitrateKbps,
+      videoBitrateKbps,
+      audioBitrateKbps,
+      includeAudio,
+      twoPass: rate === 'vbr2',
+      crf: null,
+      estimatedOutputBytes: Math.round(
+        ((videoBitrateKbps + audioBitrateKbps) * 1000 * outputDuration) / 8 + overhead
+      ),
+      qualityTier,
+      recommendation: null,
+      warnings,
+      feasible: true,
+      rateControl: rate,
+      maxBitrateKbps,
     };
   }
 
@@ -499,11 +631,13 @@ export function calculateBitratePlan(
       errorReason: `Target ukuran terlalu kecil untuk durasi ${outputDuration.toFixed(
         1
       )} detik. Minimal sekitar ${minNeededMB} MB (atau perpendek durasi / matikan audio).`,
+      rateControl: 'target_size',
+      maxBitrateKbps: null,
     };
   }
 
-  // Evaluate visual quality relative to 720p pixel area (HEVC/VP9 ~30% more efficient)
-  const codecEfficiency = format === 'hevc' || format === 'webm' ? 1.3 : 1.0;
+  // Evaluate visual quality relative to 720p pixel area (HEVC/VP9 ~30%, AV1 ~45% more efficient)
+  const codecEfficiency = codecEfficiencyFor(format);
   const pixelRatio720p = (dim.width * dim.height) / (1280 * 720);
   const normalizedKbps = (videoBitrateKbps * codecEfficiency) / Math.max(pixelRatio720p, 0.15);
 
@@ -552,5 +686,7 @@ export function calculateBitratePlan(
     recommendation,
     warnings,
     feasible: true,
+    rateControl: 'target_size',
+    maxBitrateKbps: null,
   };
 }
